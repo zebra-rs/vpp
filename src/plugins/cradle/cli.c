@@ -99,6 +99,11 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   vlib_cli_output (vm, "neighbours:    %lu set", lm->n_neighbor_sets);
   vlib_cli_output (vm, "flushes:       %lu, %lu routes removed%s", lm->n_flushes,
 		   lm->n_flushed_routes, lm->is_flushing ? ", one is at work" : "");
+  vlib_cli_output (vm, "resyncs:       %lu, %lu routes removed%s", lm->n_resyncs,
+		   lm->n_swept_routes,
+		   lm->is_sweeping  ? ", one is ending" :
+		   lm->is_resyncing ? ", one is open" :
+				      "");
 
   return 0;
 }

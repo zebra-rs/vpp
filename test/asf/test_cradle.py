@@ -219,8 +219,69 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(self.stats()["rpc_failed"], failed + 4)
         self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.130.0.0/24"))
 
+    def test_capabilities(self):
+        """the plugin says what it is and what it can do"""
+        caps = self.ok("capabilities").splitlines()
+        self.assertIn("engine vpp", caps)
+        self.assertIn("feature resync", caps)
+        # the instance is the one a probe reads, and stays
+        instance = [l for l in caps if l.startswith("instance ")]
+        self.assertEqual(instance, [f"instance {self.stats()['engine_start_time']}"])
+        self.assertEqual(self.ok("capabilities").splitlines(), caps)
+
+    def test_y_resync(self):
+        """a client keeps what the last one left, and ends with what it sent"""
+        # Named so that it runs after the tests without a name, and before
+        # the one which removes everything.
+        self.ok("nexthop", "151", "via", "10.255.0.51", instance=5151)
+        self.ok("nexthop", "152", "via", "10.255.0.52", instance=5151)
+        self.ok("route", "add", "10.151.0.0/24", "151", instance=5151)
+        self.ok("route", "add", "10.152.0.0/24", "152", instance=5151)
+        self.ok("route", "add", "2001:db8:151::/64", "152", instance=5151)
+        self.ok("route", "add", "10.153.0.0/24", "151", "table", "1510", instance=5151)
+        before = self.stats()
+
+        # another client reads: that decides nothing
+        self.assertEqual(self.stats(instance=5152)["routes4"], before["routes4"])
+        self.assertEqual(self.stats()["client_sessions"], before["client_sessions"])
+
+        # it begins a resync: it is the client now, and everything stays
+        self.ok("resync", "begin", instance=5152)
+        open_ = self.stats()
+        self.assertEqual(open_["client_sessions"], before["client_sessions"] + 1)
+        self.assertEqual(open_["flushes"], before["flushes"])
+        self.assertEqual(open_["routes4"], before["routes4"])
+        self.assertEqual(open_["resync_open"], 1)
+        self.assertIn("via 10.255.0.52", self.vapi.cli("show ip fib 10.152.0.0/24"))
+
+        # it sends one of the routes again, by another nexthop id
+        self.ok("nexthop", "161", "via", "10.255.0.51", instance=5152)
+        self.ok("route", "add", "10.151.0.0/24", "161", instance=5152)
+
+        # the end: what it did not send goes, with the table nothing is in
+        out = self.ok("resync", "end", instance=5152)
+        self.assertIn("removed 3 routes, 2 nexthops, 0 ports", out)
+        after = self.stats()
+        self.assertEqual(after["routes4"], before["routes4"] - 2)
+        self.assertEqual(after["routes6"], before["routes6"] - 1)
+        self.assertEqual(after["tables"], before["tables"] - 1)
+        self.assertEqual(after["resync_open"], 0)
+        self.assertEqual(after["swept_routes"], before["swept_routes"] + 3)
+        self.assertIn("cradle", self.vapi.cli("show ip fib 10.151.0.0/24"))
+        self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.152.0.0/24"))
+        self.assertNotIn("cradle", self.vapi.cli("show ip6 fib 2001:db8:151::/64"))
+        self.assertIn(
+            "10.151.0.0/24 table 0 id 161", self.ok("dump", "ipv4", instance=5152)
+        )
+
+        # an end which no begin came before removes nothing
+        self.assertIn("removed 0 routes", self.ok("resync", "end", instance=5152))
+        self.assertEqual(self.stats()["routes4"], after["routes4"])
+
+        self.ok("route", "del", "10.151.0.0/24", instance=5152)
+
     def test_z_new_client(self):
-        """a client which names itself takes over, what was there is removed"""
+        """a client which knows no resync takes over: what was there goes"""
         # Named so that it runs last: from here on the plugin has a client
         # with a name, which stays.
         self.ok("nexthop", "141", "via", "10.255.0.41")
@@ -230,10 +291,16 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(self.stats()["routes4"], before["routes4"] + 20000)
         self.assertIn("cradle", self.vapi.cli("show ip fib 1.0.0.0/24"))
 
-        # the first call under a name: everything goes before it is answered
+        # a call which reads is not a client yet
+        self.assertEqual(
+            self.stats(instance=4242)["routes4"], before["routes4"] + 20000
+        )
+
+        # its first change: everything goes before that is executed
+        self.ok("nexthop", "142", "via", "10.255.0.42", instance=4242)
         after = self.stats(instance=4242)
         self.assertEqual(after["routes4"], 0)
-        self.assertEqual(after["nexthops"], 0)
+        self.assertEqual(after["nexthops"], 1)
         self.assertEqual(after["flushes"], before["flushes"] + 1)
         self.assertEqual(
             after["flushed_routes"],
@@ -243,13 +310,13 @@ class TestCradle(VppAsfTestCase):
         self.assertNotIn("cradle", self.vapi.cli("show ip fib 1.0.0.0/24"))
 
         # the same name again, and a call without one: nothing is removed
-        self.ok("nexthop", "142", "via", "10.255.0.42", instance=4242)
         self.ok("route", "add", "10.140.0.0/24", "142", instance=4242)
         self.assertEqual(self.stats(instance=4242)["routes4"], 1)
         self.assertEqual(self.stats()["routes4"], 1)
         self.assertEqual(self.stats()["flushes"], after["flushes"])
 
         # another name: again
+        self.ok("nexthop", "143", "via", "10.255.0.43", instance=4243)
         self.assertEqual(self.stats(instance=4243)["routes4"], 0)
         self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.140.0.0/24"))
 

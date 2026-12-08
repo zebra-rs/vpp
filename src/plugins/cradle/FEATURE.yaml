@@ -7,7 +7,8 @@ features:
   - Routed ports, bound to the table of their VRF with their addresses
   - Neighbours
   - Dump of routes and nexthops, GetFibSummary, GetStats
-  - What a client programmed is removed when another client takes over
+  - GetCapabilities
+  - A restarted client takes over what the last one programmed and removes what it did not send again (ResyncBegin, ResyncEnd), or starts from nothing
   - The other RPCs answer UNIMPLEMENTED
 description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++, so that zebra-rs programs the FIB of VPP without a daemon in between. The calls are handed to the main thread and executed there in slices. Interfaces are those of Linux, found through linux-cp; linux-nl runs next to it with no-route-sync."
 state: experimental

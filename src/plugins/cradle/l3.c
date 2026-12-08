@@ -533,6 +533,7 @@ cradle_l3_set_port (vlib_main_t *vm, cradle_req_t *r)
 
   port->sw_if_index = lip->lip_phy_sw_if_index;
   port->table_id = r->set_port.vrf_id;
+  port->epoch = lm->epoch;
 }
 
 /* A port which was not set is not an error: a client deletes what it does
@@ -610,6 +611,7 @@ cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
 
   nh->backup_id = r->set_nexthop.backup_id;
   nh->encap = r->set_nexthop.encap;
+  nh->epoch = lm->epoch;
 }
 
 void
@@ -627,6 +629,7 @@ cradle_l3_set_nexthop_group (vlib_main_t *vm, cradle_req_t *r)
 
   vec_reset_length (g->members);
   vec_add (g->members, r->set_nexthop_group.members, r->set_nexthop_group.n_members);
+  g->epoch = lm->epoch;
 }
 
 static u8 *
@@ -836,6 +839,7 @@ l3_route_add (vlib_main_t *vm, const cradle_route_t *rt, l3_err_t *e)
   st->is_valid = 1;
   st->is_group = is_group;
   st->nexthop_id = rt->nexthop_id;
+  st->epoch = lm->epoch;
 
   /* the new one first: it may be the group which the route had, with no
      other route on it */
@@ -1176,6 +1180,11 @@ cradle_l3_add_stats (cradle_req_t *r)
     { "port_binds", lm->n_port_binds },
     { "flushes", lm->n_flushes },
     { "flushed_routes", lm->n_flushed_routes },
+    { "resyncs", lm->n_resyncs },
+    { "resync_open", lm->is_resyncing },
+    { "swept_routes", lm->n_swept_routes },
+    { "swept_nexthops", lm->n_swept_nexthops },
+    { "swept_ports", lm->n_swept_ports },
   };
 
   for (int i = 0; i < ARRAY_LEN (stats); i++)
@@ -1281,6 +1290,7 @@ l3_flush_step (vlib_main_t *vm, f64 deadline)
   hash_free (lm->table_by_id);
 
   lm->is_flushing = 0;
+  lm->is_resyncing = 0;
   return 1;
 }
 
@@ -1300,6 +1310,247 @@ cradle_l3_flush_step (vlib_main_t *vm, f64 deadline)
   vlib_worker_thread_barrier_release (vm);
 
   return is_done;
+}
+
+/*
+ * Resyncs
+ *
+ * A client which sends everything again says where that begins and where it
+ * ends. At the begin nothing is touched: the epoch goes up, and what has
+ * another epoch than that is stale. The routes stay in the FIB and forward.
+ * Whatever is set from then on gets the new epoch, whether it was there or
+ * not. The end removes what still has an old one.
+ */
+
+static void
+l3_nexthop_free (cradle_nexthop_t *nh)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  hash_unset (lm->nexthop_by_id, nh->id);
+  vec_free (nh->oif);
+  pool_put (lm->nexthops, nh);
+}
+
+/* Resyncs were begun 65535 times and none was ended: the oldest epoch would
+   come round again. Everything gets one epoch and the count starts over. */
+static void
+l3_epoch_restart (void)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_route_state_t **page, *st;
+  cradle_nexthop_t *nh;
+  cradle_port_t *port;
+  cradle_group_t *g;
+
+  vec_foreach (page, lm->route_pages)
+    if (*page)
+      for (st = *page; st < *page + CRADLE_ROUTE_PAGE_SIZE; st++)
+	st->epoch = 0;
+
+  pool_foreach (nh, lm->nexthops)
+    nh->epoch = 0;
+  pool_foreach (g, lm->groups)
+    g->epoch = 0;
+  pool_foreach (port, lm->ports)
+    port->epoch = 0;
+
+  lm->epoch = 0;
+}
+
+void
+cradle_l3_resync_begin (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  if (lm->epoch == (u16) ~0)
+    l3_epoch_restart ();
+
+  lm->epoch++;
+  lm->is_resyncing = 1;
+  lm->n_resyncs++;
+}
+
+/* The stale routes go, until the time is up. 1 when none is left. */
+static int
+l3_sweep_routes (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  u32 n = 0;
+
+  for (; lm->flush_page < vec_len (lm->route_pages); lm->flush_page++, lm->flush_slot = 0)
+    {
+      cradle_route_state_t *page = lm->route_pages[lm->flush_page];
+
+      if (page == 0)
+	continue;
+
+      /* a page of routes which stay takes time to look through as well */
+      if (lm->flush_slot == 0 && vlib_time_now (vm) > deadline)
+	return 0;
+
+      for (; lm->flush_slot < CRADLE_ROUTE_PAGE_SIZE; lm->flush_slot++)
+	{
+	  cradle_route_state_t *st = page + lm->flush_slot, old;
+	  fib_node_index_t fei;
+
+	  if (!st->is_valid || st->epoch == lm->epoch)
+	    continue;
+
+	  if ((++n & CRADLE_TIME_CHECK_MASK) == 0 && vlib_time_now (vm) > deadline)
+	    return 0;
+
+	  fei = ((fib_node_index_t) lm->flush_page << CRADLE_ROUTE_PAGE_LOG2) + lm->flush_slot;
+	  old = *st;
+	  st->is_valid = 0;
+
+	  lm->n_routes[fib_entry_get_prefix (fei)->fp_proto]--;
+	  fib_table_entry_delete_index (fei, lm->fib_src);
+	  l3_route_unref (&old);
+	  r->resync_end.routes++;
+	}
+    }
+
+  return 1;
+}
+
+/* A table other than the default one which no port is in and which has no
+   route of the plugin. */
+static int
+l3_table_is_unused (cradle_table_t *t)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  fib_protocol_t fproto;
+  cradle_port_t *port;
+
+  if (t->table_id == 0)
+    return 0;
+
+  pool_foreach (port, lm->ports)
+    if (port->table_id == t->table_id)
+      return 0;
+
+  FOR_EACH_FIB_IP_PROTOCOL (fproto)
+  if (fib_table_get_num_entries (t->fib_index[fproto], fproto, lm->fib_src))
+    return 0;
+
+  return 1;
+}
+
+/* What is left to do once the stale routes are gone. */
+static void
+l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  u32 *stale = 0, *i, *id;
+  cradle_nexthop_t *nh;
+  cradle_port_t *port;
+  cradle_table_t *t;
+  cradle_group_t *g;
+  l3_err_t e;
+
+  /* the ports which were not set again leave their tables */
+  pool_foreach (port, lm->ports)
+    if (port->epoch != lm->epoch)
+      vec_add1 (stale, port - lm->ports);
+
+  vec_foreach (i, stale)
+    {
+      port = pool_elt_at_index (lm->ports, *i);
+      if (l3_port_unbind (vm, port, &e) < 0)
+	log_err ("resync: %s", e.msg);
+      l3_port_free (port);
+      r->resync_end.ports++;
+    }
+
+  /* A group or a nexthop which was not set again and which a fresh route
+     names all the same is in use, by a client which counts on it: it stays.
+     So does a nexthop of a group which stays. */
+  vec_reset_length (stale);
+  pool_foreach (g, lm->groups)
+    {
+      if (g->epoch != lm->epoch && g->n_routes == 0)
+	vec_add1 (stale, g - lm->groups);
+      else
+	g->epoch = lm->epoch;
+    }
+
+  vec_foreach (i, stale)
+    {
+      l3_group_free (pool_elt_at_index (lm->groups, *i));
+      r->resync_end.nexthops++;
+    }
+
+  pool_foreach (g, lm->groups)
+    vec_foreach (id, g->members)
+      if ((nh = l3_nexthop_find (*id)))
+	nh->epoch = lm->epoch;
+
+  vec_reset_length (stale);
+  pool_foreach (nh, lm->nexthops)
+    {
+      if (nh->epoch != lm->epoch && nh->n_routes == 0)
+	vec_add1 (stale, nh - lm->nexthops);
+      else
+	nh->epoch = lm->epoch;
+    }
+
+  vec_foreach (i, stale)
+    {
+      l3_nexthop_free (pool_elt_at_index (lm->nexthops, *i));
+      r->resync_end.nexthops++;
+    }
+
+  /* the tables which nothing is in any more */
+  vec_reset_length (stale);
+  pool_foreach (t, lm->tables)
+    if (l3_table_is_unused (t))
+      vec_add1 (stale, t - lm->tables);
+
+  vec_foreach (i, stale)
+    {
+      t = pool_elt_at_index (lm->tables, *i);
+      l3_table_unlock (t);
+      hash_unset (lm->table_by_id, t->table_id);
+      pool_put (lm->tables, t);
+    }
+
+  vec_free (stale);
+}
+
+/* The workers are stopped for each slice, as they are for one of the flush
+   and for the same reason. An end without a begin finds nothing stale. */
+int
+cradle_l3_resync_end (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  int is_done;
+
+  if (!lm->is_resyncing)
+    return 1;
+
+  if (!lm->is_sweeping)
+    {
+      lm->is_sweeping = 1;
+      lm->flush_page = 0;
+      lm->flush_slot = 0;
+    }
+
+  vlib_worker_thread_barrier_sync (vm);
+  if ((is_done = l3_sweep_routes (vm, r, deadline)))
+    l3_sweep_rest (vm, r);
+  vlib_worker_thread_barrier_release (vm);
+
+  if (!is_done)
+    return 0;
+
+  lm->is_sweeping = 0;
+  lm->is_resyncing = 0;
+  lm->n_swept_routes += r->resync_end.routes;
+  lm->n_swept_nexthops += r->resync_end.nexthops;
+  lm->n_swept_ports += r->resync_end.ports;
+
+  return 1;
 }
 
 /*
