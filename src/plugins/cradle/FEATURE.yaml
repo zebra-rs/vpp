@@ -1,0 +1,9 @@
+---
+name: Cradle gRPC server
+maintainer: Kunihiro Ishiguro
+features:
+  - gRPC server of the cradle.v1 service on a Unix socket, inside VPP
+  - GetStats, the other RPCs answer UNIMPLEMENTED
+description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++. The calls are handed to the main thread and executed there in slices. This is the skeleton, nothing is programmed into the data plane yet."
+state: experimental
+properties: [CLI]
