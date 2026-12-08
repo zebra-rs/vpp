@@ -1,0 +1,3 @@
+# cradle.proto is a copy of the contract as cradle-rs has it, and keeps its
+# formatting: the copies are compared.
+DisableFormat: true

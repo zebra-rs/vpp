@@ -20,6 +20,7 @@ typedef struct
   u32 oif_index;	  /* the ifindex of Linux */
   u32 backup_id;
   u32 n_routes; /* which use it by its id; those of a group are not counted */
+  u16 epoch;	/* of the resync it was last set in */
   u8 has_gateway;
   u8 is_ip6; /* the family of the gateway */
   u8 encap;  /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
@@ -30,6 +31,7 @@ typedef struct
   u32 id;
   u32 *members; /* the ids of nexthops */
   u32 n_routes;
+  u16 epoch;
 } cradle_group_t;
 
 /* A table of VPP for a table of Linux, with the same id. */
@@ -45,6 +47,7 @@ typedef struct
   u8 *name; /* in Linux, a c-string */
   u32 sw_if_index;
   u32 table_id;
+  u16 epoch;
 } cradle_port_t;
 
 /* What the plugin knows of a route beyond what the FIB of VPP has: the id it
@@ -52,6 +55,7 @@ typedef struct
 typedef struct
 {
   u32 nexthop_id;
+  u16 epoch; /* of the resync it was last added in */
   u8 is_valid;
   u8 is_group;
 } cradle_route_state_t;
@@ -91,6 +95,12 @@ typedef struct
   u32 flush_page;
   u32 flush_slot;
 
+  /* Resyncs, see cradle_l3_resync_begin(). What was set before the last one
+     began has another epoch than this and is stale. */
+  u16 epoch;
+  u8 is_resyncing; /* one was begun and not ended */
+  u8 is_sweeping;  /* its end is at work, with the cursor of the flush */
+
   /* counters */
   u64 n_route_adds;
   u64 n_route_dels;
@@ -101,6 +111,10 @@ typedef struct
   u64 n_port_binds; /* an interface was moved to another table */
   u64 n_flushes;
   u64 n_flushed_routes;
+  u64 n_resyncs;
+  u64 n_swept_routes;
+  u64 n_swept_nexthops; /* and groups */
+  u64 n_swept_ports;
 } cradle_l3_main_t;
 
 extern cradle_l3_main_t cradle_l3_main;
@@ -133,5 +147,12 @@ int cradle_l3_add_stats (cradle_req_t *r);
 int cradle_l3_is_empty (void);
 void cradle_l3_flush_start (void);
 int cradle_l3_flush_step (vlib_main_t *vm, f64 deadline);
+
+/* A resync. From its begin everything which is there is stale, and fresh
+   again once it is set again. Its end removes what is still stale: it works
+   until the time is up and returns 1 when it is finished, 0 if it has to be
+   called again. */
+void cradle_l3_resync_begin (vlib_main_t *vm, cradle_req_t *r);
+int cradle_l3_resync_end (vlib_main_t *vm, cradle_req_t *r, f64 deadline);
 
 u8 *format_cradle_nexthop (u8 *s, va_list *args);

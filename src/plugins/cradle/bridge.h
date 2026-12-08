@@ -55,6 +55,8 @@ typedef enum
   CRADLE_OP_SET_NEIGHBOR,    /* SetNeighbor4 and SetNeighbor6 */
   CRADLE_OP_GET_FIB_SUMMARY,
   CRADLE_OP_DUMP,
+  CRADLE_OP_RESYNC_BEGIN,
+  CRADLE_OP_RESYNC_END,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -142,6 +144,9 @@ typedef struct cradle_req
      it gave nothing. See the sessions of cradle.c. */
   uint64_t client;
 
+  /* of the main thread: a call which takes several slices was begun */
+  uint8_t is_started;
+
   union
   {
     struct
@@ -214,6 +219,14 @@ typedef struct cradle_req
       /* the reply */
       uint64_t routes4;
     } get_fib_summary;
+
+    struct
+    {
+      /* the reply: what was removed */
+      uint64_t routes;
+      uint64_t nexthops; /* and groups */
+      uint64_t ports;
+    } resync_end;
 
     struct
     {
@@ -334,6 +347,10 @@ typedef struct
      a new thread is put, which is the CPU of the main thread. */
   const uint32_t *cpus;
   uint32_t n_cpus;
+
+  /* What GetCapabilities answers, which the gRPC side does by itself. */
+  const char *version;
+  uint64_t instance;
 } cradle_server_config_t;
 
 /* Creates the control thread, which starts the server. The outcome is in

@@ -36,6 +36,8 @@ usage ()
     "\n"
     "stats                                    GetStats\n"
     "summary                                  GetFibSummary\n"
+    "capabilities                             GetCapabilities\n"
+    "resync begin | resync end                what is there is stale, what is still stale goes\n"
     "unimplemented                            expects UNIMPLEMENTED from an RPC VPP does not have\n"
     "bench <calls> <threads>                  GetStats <calls> times from <threads> threads\n"
     "port set <name> <table> | port del <name>\n"
@@ -117,6 +119,57 @@ unimplemented (Cradle::Stub *stub)
 
   printf ("DelIlm: UNIMPLEMENTED\n");
   return 0;
+}
+
+static int
+capabilities (Cradle::Stub *stub)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::CapabilitiesRequest req;
+  cradle::v1::Capabilities reply;
+
+  set_deadline (&ctx);
+  if (report ("GetCapabilities", stub->GetCapabilities (&ctx, req, &reply)))
+    return 1;
+
+  printf ("engine %s\nversion %s\ninstance %llu\n", reply.engine ().c_str (),
+	  reply.version ().c_str (), (unsigned long long) reply.instance ());
+  for (const auto &f : reply.features ())
+    printf ("feature %s\n", f.c_str ());
+  return 0;
+}
+
+static int
+resync (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+
+  if (args.size () == 1 && args[0] == "begin")
+    {
+      cradle::v1::ResyncBeginRequest req;
+      cradle::v1::Empty reply;
+
+      set_deadline (&ctx);
+      return report ("ResyncBegin", stub->ResyncBegin (&ctx, req, &reply));
+    }
+
+  if (args.size () == 1 && args[0] == "end")
+    {
+      cradle::v1::ResyncEndRequest req;
+      cradle::v1::ResyncEndReply reply;
+
+      /* it is answered when what is stale is gone */
+      set_deadline (&ctx, 120);
+      if (report ("ResyncEnd", stub->ResyncEnd (&ctx, req, &reply)))
+	return 1;
+
+      printf ("removed %llu routes, %llu nexthops, %llu ports\n",
+	      (unsigned long long) reply.routes (), (unsigned long long) reply.nexthops (),
+	      (unsigned long long) reply.ports ());
+      return 0;
+    }
+
+  return usage ();
 }
 
 static int
@@ -627,6 +680,10 @@ main (int argc, char **argv)
     return stats (stub.get ());
   if (command == "summary" && args.empty ())
     return summary (stub.get ());
+  if (command == "capabilities" && args.empty ())
+    return capabilities (stub.get ());
+  if (command == "resync")
+    return resync (stub.get (), args);
   if (command == "unimplemented" && args.empty ())
     return unimplemented (stub.get ());
   if (command == "bench" && args.size () == 2)

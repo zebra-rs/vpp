@@ -202,6 +202,27 @@ private:
   cradle::v1::FibSummary *reply_;
 };
 
+class ResyncEndCall final : public Call
+{
+public:
+  ResyncEndCall (Server *server, grpc::CallbackServerContext *ctx,
+		 cradle::v1::ResyncEndReply *reply)
+      : Call (server, ctx, CRADLE_OP_RESYNC_END), reply_ (reply)
+  {
+  }
+
+  void
+  FillReply () override
+  {
+    reply_->set_routes (req.resync_end.routes);
+    reply_->set_nexthops (req.resync_end.nexthops);
+    reply_->set_ports (req.resync_end.ports);
+  }
+
+private:
+  cradle::v1::ResyncEndReply *reply_;
+};
+
 /* The calls whose requests point at what the call holds. */
 class GroupCall final : public Call
 {
@@ -279,6 +300,11 @@ public:
   Unary *SetNeighbor6 (Ctx *, const cradle::v1::Neighbor6 *, Empty *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
 							 const cradle::v1::DumpRequest *) override;
+  Unary *GetCapabilities (Ctx *, const cradle::v1::CapabilitiesRequest *,
+			  cradle::v1::Capabilities *) override;
+  Unary *ResyncBegin (Ctx *, const cradle::v1::ResyncBeginRequest *, Empty *) override;
+  Unary *ResyncEnd (Ctx *, const cradle::v1::ResyncEndRequest *,
+		    cradle::v1::ResyncEndReply *) override;
 
 private:
   /* Answers a call whose arguments cannot be read, without the main
@@ -295,8 +321,22 @@ class Server
 public:
   Server (cradle_bridge_t *bridge, const cradle_server_config_t *c)
       : bridge_ (bridge), path_ (c->socket_path), mode_ (c->socket_mode),
-	cpus_ (c->cpus, c->cpus + c->n_cpus)
+	cpus_ (c->cpus, c->cpus + c->n_cpus), version_ (c->version ? c->version : ""),
+	instance_ (c->instance)
   {
+  }
+
+  /* what GetCapabilities answers */
+  const std::string &
+  version () const
+  {
+    return version_;
+  }
+
+  uint64_t
+  instance () const
+  {
+    return instance_;
   }
 
   int
@@ -403,6 +443,8 @@ private:
   mode_t mode_;
   pthread_t thread_{};
   std::vector<uint32_t> cpus_;
+  std::string version_;
+  uint64_t instance_;
   std::atomic<bool> stop_{ false };
   std::atomic<bool> accepting_{ true };
   std::atomic<long> in_flight_{ 0 };
@@ -516,6 +558,43 @@ grpc::ServerUnaryReactor *
 Service::GetStats (Ctx *ctx, const cradle::v1::StatsRequest *, cradle::v1::StatsReply *reply)
 {
   Call *c = new GetStatsCall (server_, ctx, reply);
+
+  server_->Submit (c);
+  return c;
+}
+
+/* What the engine is does not change while it runs, so this is answered
+   here. It says nothing of the main thread: GetStats is the call to probe
+   that with. */
+grpc::ServerUnaryReactor *
+Service::GetCapabilities (Ctx *ctx, const cradle::v1::CapabilitiesRequest *,
+			  cradle::v1::Capabilities *reply)
+{
+  grpc::ServerUnaryReactor *reactor = ctx->DefaultReactor ();
+
+  reply->set_engine ("vpp");
+  reply->set_version (server_->version ());
+  reply->set_instance (server_->instance ());
+  reply->add_features ("resync");
+
+  reactor->Finish (grpc::Status::OK);
+  return reactor;
+}
+
+grpc::ServerUnaryReactor *
+Service::ResyncBegin (Ctx *ctx, const cradle::v1::ResyncBeginRequest *, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_RESYNC_BEGIN);
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::ResyncEnd (Ctx *ctx, const cradle::v1::ResyncEndRequest *,
+		    cradle::v1::ResyncEndReply *reply)
+{
+  Call *c = new ResyncEndCall (server_, ctx, reply);
 
   server_->Submit (c);
   return c;

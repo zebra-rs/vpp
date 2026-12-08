@@ -153,10 +153,22 @@ What the calls do
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
      - The counters of the plugin, see `Showing the state`_.
+   * - ``GetCapabilities``
+     - What the engine is: ``vpp``, the version of VPP, the instance, which
+       is ``engine_start_time``, and the features, of which there is one,
+       ``resync``. It is answered without the main thread.
+   * - ``ResyncBegin``
+     - Everything the plugin holds is stale from here on, and stays as it
+       is. What is set again, or new, is not stale. See `Clients`_.
+   * - ``ResyncEnd``
+     - What is still stale is removed, and the reply says how much. It is
+       answered when that is done. Without a begin before it, it removes
+       nothing.
 
 A table of VPP has the id of the table of Linux. Table 0 is the default
 table of VPP, the main table of Linux. Any other is made when a route or a
-port first names it and deleted when the client goes, see `Clients`_.
+port first names it, and deleted when the client goes or when a resync ends
+and nothing is in it, see `Clients`_.
 
 The source ``cradle`` ranks above that of linux-nl and below the routes of
 the interfaces: a prefix which an address of VPP puts on a link stays there
@@ -166,7 +178,8 @@ Routes to multicast prefixes and to the link-local prefix of IPv6 are
 answered ``OK`` and not added. VPP forwards those by itself, and linux-nl
 leaves them out too.
 
-A nexthop is kept until its client goes: the client never deletes one, and
+A nexthop is kept until its client goes, or until a resync ends in which it
+was not set again and no route uses it: the client never deletes one, and
 sets the id again for a route to come. A group is forgotten with the last
 route which uses it. Setting an id again changes what later routes get and
 leaves the routes which were added with it as they are.
@@ -201,11 +214,40 @@ itself, with the gRPC metadata ``cradle-client-instance`` on every call: a
 number which differs for each start of the client and is not 0, such as the
 time it started. The plugin compares it and reads nothing else from it.
 
-The first call under another name than the last removes everything before
-it is executed: the routes, the nexthops and groups, the bindings of the
-ports, and the tables. A million routes are removed in 0.4 s, in 0.8 s when
-VPP has workers, in slices, and that call waits for it. Calls without the
-metadata belong to whichever client is there, and remove nothing.
+A call under another name than the last comes from a control plane which
+has restarted. What becomes of the state the last one left is up to the new
+client, by the first call with which it changes anything:
+
+``ResyncBegin``
+  Everything stays and forwards. The client sends what it wants VPP to
+  hold, in any order and for as long as it takes to learn it, and then
+  ``ResyncEnd``, at which the plugin removes what was not sent: routes,
+  nexthops and groups which no route uses, the bindings of ports, and the
+  tables nothing is left in. A route which is sent again by another
+  nexthop id is replaced as any route is. One which is not sent keeps the
+  paths it was added with, whatever its nexthop id means by now. A control
+  plane restarts this way without an interruption: pings through VPP lost
+  nothing while zebra-rs was killed and started again.
+
+any other call
+  Everything is removed before the call is executed: the routes, the
+  nexthops and groups, the bindings of the ports, and the tables. That is
+  what a client gets which does not know of resyncs, and one which wants
+  to start from nothing.
+
+A call which only reads, ``GetStats``, ``GetFibSummary``, ``Dump`` and
+``GetCapabilities``, decides nothing and makes no client: a control plane
+probes the plugin and asks what it can do before it takes it over. Calls
+without the metadata belong to whichever client is there, and remove
+nothing.
+
+The same client may begin a resync at any time, to have the plugin drop
+what it no longer wants without naming it. A begin while a resync is open
+starts it over: what was sent since the first begin is stale again.
+
+A million routes are removed in 0.4 s, in 0.8 s when VPP has workers, by
+either way, in slices. The call which causes it, the first one of a client
+or ``ResyncEnd``, waits for it.
 
 This is the other half of ``engine_start_time``, by which a client tells
 that VPP started again, see `Showing the state`_.
@@ -225,8 +267,9 @@ apart from VPP, and the code is split along them, see ``bridge.h``:
 
 The process node works in slices of at most 64 calls or 500 microseconds
 and then lets the main loop run, so a burst of calls does not hold up the
-CLI, the API or the timers. A batch of routes, a dump and the removal of
-what a client left are spread over as many slices as they need. A slice is
+CLI, the API or the timers. A batch of routes, a dump, the removal of what
+a client left and the end of a resync are spread over as many slices as
+they need. A slice is
 longer than that when a pool of the FIB has to grow: 28 ms was the longest
 while a million routes were added.
 
@@ -241,7 +284,8 @@ The removal of what a client left would wait a million times: 12 s with two
 idle workers, more with busy ones. It stops the workers for each of its
 slices instead, and lets them run for a millisecond after each, which is
 what VPP asks for between two stops. Pings through the workers lost nothing
-while a million routes were removed, and waited 2 ms at most.
+while a million routes were removed, and waited 2 ms at most. The end of a
+resync does the same: half of a million routes went in 0.45 s.
 
 Moving a port, a new table and a neighbour stop the workers too: 7 ms for
 the first port of a table.
@@ -295,6 +339,7 @@ Showing the state
    ports:         0, 1 tables, 0 moves of an interface
    neighbours:    6 set
    flushes:       0, 0 routes removed
+   resyncs:       1, 0 routes removed, one is open
 
    vpp# show cradle nexthops
    nexthop 1: via 10.0.12.2 ifindex 7, 2 routes
@@ -309,6 +354,9 @@ A call is ``failed`` when the main thread refused it, ``invalid`` when an
 argument could not be read, which is answered without the main thread, and
 ``refused`` when VPP was stopping. The routes themselves are in ``show ip
 fib`` and ``show ip6 fib``, under the source ``cradle``.
+
+``flushes`` counts the times everything was removed for a new client, and
+``resyncs`` the begins of a resync, with the routes each way took away.
 
 ``GetStats`` returns the same counters. It is the call which zebra-rs probes
 an engine with.
@@ -334,6 +382,9 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock port set e1 100
    $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
    $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
+   $ cradle_test_client /run/vpp/cradle.sock capabilities
+   $ cradle_test_client --instance 43 /run/vpp/cradle.sock resync begin
+   $ cradle_test_client --instance 43 /run/vpp/cradle.sock resync end
    $ cradle_test_client /run/vpp/cradle.sock bench 20000 8
 
 ``load`` adds or deletes that many /24 routes, one ``AddRoute4`` or one
@@ -344,7 +395,8 @@ the first of them may have to wait for. Without arguments it lists its
 commands.
 
 ``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
-the server, routes, groups, tables, the refusals and a new client. There is
+the server, routes, groups, tables, the refusals, the capabilities, a
+resync and a new client which knows of none. There is
 no linux-cp in it, so its nexthops are gateways without an interface. Ports
 and interfaces are tested with zebra-rs as the client, by the features
 ``vpp_cradle`` and ``vpp_vrf_cradle`` of its BDD suite.

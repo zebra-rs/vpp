@@ -87,6 +87,10 @@ format_cradle_op (u8 *s, va_list *args)
       return format (s, "GetFibSummary");
     case CRADLE_OP_DUMP:
       return format (s, "Dump");
+    case CRADLE_OP_RESYNC_BEGIN:
+      return format (s, "ResyncBegin");
+    case CRADLE_OP_RESYNC_END:
+      return format (s, "ResyncEnd");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -156,10 +160,10 @@ static int
 cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
 {
   cradle_main_t *cm = &cradle_main;
-  int is_start = r->op != CRADLE_OP_ADD_ROUTE_BATCH || r->add_route_batch.n_done == 0;
 
-  if (is_start)
+  if (!r->is_started)
     {
+      r->is_started = 1;
       r->status = CRADLE_STATUS_OK;
       cm->n_requests++;
       if (r->op < CRADLE_N_OPS)
@@ -201,6 +205,23 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
       break;
     case CRADLE_OP_DUMP:
       cradle_l3_dump (vm, r);
+      /* it comes back for its next part, which is a call again */
+      r->is_started = 0;
+      break;
+    case CRADLE_OP_RESYNC_BEGIN:
+      cradle_l3_resync_begin (vm, r);
+      break;
+    case CRADLE_OP_RESYNC_END:
+      {
+	int was_open = cradle_l3_main.is_resyncing;
+
+	if (!cradle_l3_resync_end (vm, r, deadline))
+	  return 0;
+	if (was_open)
+	  log_notice ("the resync ended: %lu routes, %lu nexthops and %lu ports which were not "
+		      "sent again are removed",
+		      r->resync_end.routes, r->resync_end.nexthops, r->resync_end.ports);
+      }
       break;
     default:
       cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "not implemented by VPP");
@@ -220,11 +241,21 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
  *
  * What the plugin holds was built by one client. A client says which one it
  * is with each call: the metadata cradle-client-instance, a number which
- * differs each time the client starts. When a call comes from another client
- * than the one before, the control plane has restarted and knows nothing of
- * what the plugin holds, so all of it is removed before the call is
- * executed, and the client programs the plugin from nothing. That is what
- * happens to an engine which the control plane starts itself.
+ * differs each time the client starts. A call from another client than the
+ * one before says that the control plane has restarted and knows nothing of
+ * what the plugin holds. What happens to that is the choice of the new
+ * client, by the first call with which it changes anything:
+ *
+ * - ResyncBegin: everything stays and forwards, as stale. The client sends
+ *   what it wants, and ends the resync when it has; what it did not send
+ *   goes then. A control plane restarts this way without an interruption.
+ * - any other call: everything is removed before the call is executed, and
+ *   the client programs the plugin from nothing. That is what happens to an
+ *   engine which the control plane starts itself, and what a client does
+ *   which does not know of resyncs.
+ *
+ * A call which only reads changes nothing and decides nothing: a client
+ * probes the plugin, and asks what it can do, before it takes it over.
  *
  * A call without the number belongs to the session there is: a tool, or a
  * client which does not know of this.
@@ -232,20 +263,35 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
  * 1 if a flush was started for the call.
  */
 static int
+cradle_op_only_reads (u32 op)
+{
+  return op == CRADLE_OP_GET_STATS || op == CRADLE_OP_GET_FIB_SUMMARY || op == CRADLE_OP_DUMP;
+}
+
+static int
 cradle_session_check (cradle_main_t *cm, cradle_req_t *r)
 {
-  if (r->client == 0 || r->client == cm->client)
+  if (r->client == 0 || r->client == cm->client || cradle_op_only_reads (r->op))
     return 0;
-
-  log_notice ("a new client, instance %lu%s", r->client,
-	      cradle_l3_is_empty () ? "" : ": what the last one programmed is removed");
 
   cm->client = r->client;
   cm->n_sessions++;
 
   if (cradle_l3_is_empty ())
-    return 0;
+    {
+      log_notice ("a new client, instance %lu", r->client);
+      return 0;
+    }
 
+  if (r->op == CRADLE_OP_RESYNC_BEGIN)
+    {
+      log_notice ("a new client, instance %lu: it keeps what the last one programmed until its "
+		  "resync ends",
+		  r->client);
+      return 0;
+    }
+
+  log_notice ("a new client, instance %lu: what the last one programmed is removed", r->client);
   cradle_l3_flush_start ();
   return 1;
 }
@@ -471,6 +517,8 @@ cradle_start (vlib_main_t *vm)
   sc.cpus = cm->cpus;
   sc.n_cpus = vec_len (cm->cpus);
   sc.socket_path = (char *) cm->socket_name;
+  sc.version = VPP_BUILD_VER;
+  sc.instance = cm->start_time;
   if ((rv = cradle_server_start (&cm->bridge, &sc)) < 0)
     {
       log_err ("cannot create the control thread: %s", strerror (-rv));
@@ -492,15 +540,17 @@ cradle_start (vlib_main_t *vm)
    turns: the turns are now as long as a slice, and the CLI, the API and the
    netlink socket of linux-nl would wait for half a second.
 
-   A flush stops the workers for each of its slices, and VPP keeps them
-   running for some time after a stop: the next stop spins until then. That
-   time is waited out here instead, where the main loop runs. */
+   A flush, and the end of a resync, stop the workers for each of their
+   slices, and VPP keeps them running for some time after a stop: the next
+   stop spins until then. That time is waited out here instead, where the
+   main loop runs. */
 static void
 cradle_yield (vlib_main_t *vm)
 {
   f64 dt = vm->barrier_no_close_before - vlib_time_now (vm);
 
-  if (cradle_l3_main.is_flushing && !vlib_process_suspend_time_is_zero (dt))
+  if ((cradle_l3_main.is_flushing || cradle_l3_main.is_sweeping) &&
+      !vlib_process_suspend_time_is_zero (dt))
     {
       vlib_process_suspend (vm, dt);
       return;
