@@ -44,9 +44,10 @@ from vpp_ikev2 import Profile, IDType, AuthMethod
 from vpp_ipip_tun_interface import VppIpIpTunInterface
 from vpp_ipsec import VppIpsecSA
 from vpp_gre_interface import VppGreInterface
-from vpp_ip_route import VppIpRoute, VppRoutePath
+from vpp_ip_route import VppIpRoute, VppIpTable, VppRoutePath
 from vpp_papi import VppEnum
 from vpp_papi_exceptions import CliFailedCommandError
+from vpp_yaml_testcase import VppYamlTestCase, VppYamlBadConfigTestCase
 
 try:
     text_type = unicode
@@ -3056,6 +3057,9 @@ class TestInitiatorPeerRekeyAfterRefusal(TestInitiatorPeerRekey):
         request = self.get_ike_header(self.pg0.get_capture(1)[0])
         self.assertEqual(request.exch_type, 36)  # CREATE_CHILD_SA
         self.assertNotIn("Response", request.flags)
+        # every exchange has a fresh nonce, VPP keeps the one it sent
+        plain = self.sa.hmac_and_decrypt(request)
+        self.sa.i_nonce = ikev2.IKEv2_payload_SA(plain)[ikev2.IKEv2_payload_Nonce].load
         self.before_refusal(request)
         header = ikev2.IKEv2(
             init_SPI=self.sa.ispi,
@@ -3113,6 +3117,165 @@ class TestInitiatorPeerPfsRekey(TestInitiatorPeerRekey):
     """Peer-initiated Child SA rekey with ECP-384 PFS."""
 
     pfs_group = 20
+
+
+class TestInitiatorPeerRekeySA(TestInitiatorPsk):
+    """The original IKE responder rekeys the IKE SA and becomes the
+    initiator of the new one (RFC 7296 section 2.18)"""
+
+    vpp_worker_count = 2
+
+    def new_ike_sa(self):
+        """the new IKE SA of the peer, which is its initiator"""
+        old = self.sa
+        newsa = copy(old)
+        newsa.is_initiator = True
+        newsa.ispi = os.urandom(8)
+        newsa.rspi = 8 * b"\x00"
+        newsa.i_nonce = os.urandom(32)
+        newsa.msg_id = 0
+        newsa.i_id, newsa.r_id = old.r_id, old.i_id
+        c = copy(old.child_sas[0])
+        c.ispi, c.rspi = c.rspi, c.ispi
+        for i, r in (("sk_ei", "sk_er"), ("sk_ai", "sk_ar"), ("salt_ei", "salt_er")):
+            if hasattr(c, i):
+                vi, vr = getattr(c, i), getattr(c, r)
+                setattr(c, i, vr)
+                setattr(c, r, vi)
+        newsa.child_sas = [c]
+        newsa.generate_dh_data()
+        return newsa
+
+    def verify_del_sa(self, packet):
+        if self.sa.is_initiator:
+            TemplateResponder.verify_del_sa(self, packet)
+        else:
+            super().verify_del_sa(packet)
+
+    def initiate_del_sa_from_initiator(self):
+        """VPP deletes the IKE SA, also as the responder of it"""
+        if not self.sa.is_initiator:
+            return super().initiate_del_sa_from_initiator()
+        self.pg0.enable_capture()
+        self.pg_start()
+        self.vapi.ikev2_initiate_del_ike_sa(ispi=int.from_bytes(self.sa.ispi, "little"))
+        ih = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertNotIn("Response", ih.flags)
+        self.assertNotIn("Initiator", ih.flags)
+        self.assertEqual(ih.init_SPI, self.sa.ispi)
+        self.assertEqual(ih.resp_SPI, self.sa.rspi)
+        d = ikev2.IKEv2_payload_Delete(self.sa.hmac_and_decrypt(ih))
+        self.assertEqual(d.proto, 1)  # IKEv2
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            flags="Initiator+Response",
+            exch_type="INFORMATIONAL",
+            id=ih.id,
+            next_payload="Encrypted",
+        )
+        resp = self.encrypt_ike_msg(header, b"", None)
+        self.send_and_assert_no_replies(self.pg0, resp)
+
+    def rekey_ike_sa_from_responder(self, newsa):
+        sa = TemplateResponder.generate_sa_init_payload(
+            self, spi=newsa.ispi, dh_pub_key=newsa.i_dh_data, nonce=newsa.i_nonce
+        )
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags=0,
+            exch_type="CREATE_CHILD_SA",
+        )
+        packet = self.create_packet(
+            self.pg0,
+            self.encrypt_ike_msg(header, sa, "SA"),
+            self.sa.sport,
+            self.sa.dport,
+            self.sa.natt,
+            self.ip6,
+        )
+        ih = self.get_ike_header(self.send_and_expect(self.pg0, packet, self.pg0)[0])
+        self.assertIn("Response", ih.flags)
+        self.assertIn("Initiator", ih.flags)
+        plain = self.sa.hmac_and_decrypt(ih)
+        resp = ikev2.IKEv2_payload_SA(plain)
+        newsa.rspi = resp[ikev2.IKEv2_payload_Proposal].SPI
+        newsa.r_nonce = resp[ikev2.IKEv2_payload_Nonce].load
+        newsa.r_dh_data = resp[ikev2.IKEv2_payload_KE].load
+        newsa.complete_dh_data()
+        newsa.calc_keys(sk_d=self.sa.sk_d)
+
+    def rekey_child_from_vpp(self):
+        """VPP, the responder of the IKE SA, rekeys the Child SA"""
+        c = self.sa.child_sas[0]
+        old_vpp_spi = c.rspi
+        self.pg0.enable_capture()
+        self.pg_start()
+        self.vapi.ikev2_initiate_rekey_child_sa(ispi=int.from_bytes(c.ispi, "little"))
+        ih = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(ih.exch_type, 36)  # CREATE_CHILD_SA
+        self.assertNotIn("Response", ih.flags)
+        self.assertNotIn("Initiator", ih.flags)
+        self.assertEqual(ih.init_SPI, self.sa.ispi)
+        self.assertEqual(ih.resp_SPI, self.sa.rspi)
+        plain = self.sa.hmac_and_decrypt(ih)
+        sa = ikev2.IKEv2_payload_SA(plain)
+        notify = sa[ikev2.IKEv2_payload_Notify]
+        self.assertEqual(notify.type, 16393)  # REKEY_SA
+        self.assertEqual(notify.SPI, old_vpp_spi)
+        vpp_nonce = sa[ikev2.IKEv2_payload_Nonce].load
+        my_nonce = os.urandom(32)
+        my_spi = os.urandom(4)
+        c.rspi = sa[ikev2.IKEv2_payload_Proposal].SPI
+        c.ispi = my_spi
+        sa[ikev2.IKEv2_payload_Proposal].SPI = my_spi
+        sa[ikev2.IKEv2_payload_Nonce].load = my_nonce
+
+        # the KEYMAT of the exchange VPP initiated, its keys come first; VPP
+        # keeps its own nonce as the one of the responder of the IKE SA
+        i_nonce = self.sa.i_nonce
+        self.sa.i_nonce, self.sa.r_nonce = vpp_nonce, my_nonce
+        self.sa.calc_child_keys()
+        self.sa.i_nonce, self.sa.r_nonce = i_nonce, vpp_nonce
+        c.sk_ei, c.sk_er = c.sk_er, c.sk_ei
+        c.sk_ai, c.sk_ar = c.sk_ar, c.sk_ai
+        if hasattr(c, "salt_ei"):
+            c.salt_ei, c.salt_er = c.salt_er, c.salt_ei
+
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            flags="Initiator+Response",
+            exch_type=36,
+            id=ih.id,
+            next_payload="Encrypted",
+        )
+        resp = self.encrypt_ike_msg(header, sa, "SA")
+        packet = self.create_packet(
+            self.pg0, resp, self.sa.sport, self.sa.dport, self.sa.natt, self.ip6
+        )
+        self.send_and_assert_no_replies(self.pg0, packet)
+
+    def test_initiator(self):
+        super().test_initiator()
+        newsa = self.new_ike_sa()
+        self.rekey_ike_sa_from_responder(newsa)
+        self.assertEqual(len(self.vapi.ikev2_sa_dump()), 2)
+
+        # the old IKE SA goes, the Child SA stays with the new one
+        self.initiate_del_sa_from_responder()
+        self.sa = newsa
+        self.idi, self.idr = self.idr, self.idi
+        self.verify_ike_sas()
+        self.verify_ike_sas_v2()
+        self.verify_ipsec_sas()
+
+        # VPP sends as the responder of the new IKE SA
+        self.rekey_child_from_vpp()
+        self.verify_ike_sas()
+        self.verify_ipsec_sas(is_rekey=True)
 
 
 class TestInitiatorPeerChildDelete(TestInitiatorPsk):
@@ -5600,6 +5763,311 @@ class TestMalformedMessages(TemplateResponder, Ikev2Params):
         self.pkt_count = 254
         self.verify_bad_packet_length()
         self.verify_bad_sa_payload_length()
+
+
+@unittest.skipIf(
+    "ikev2" in config.excluded_plugins or "ipip" in config.excluded_plugins,
+    "Exclude tests requiring IKEv2 plugin and IPIP plugin",
+)
+class TestInitiatorResponderOneInstance(VppTestCase):
+    """test ikev2 - initiator and responder of an IKE SA in one instance"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestInitiatorResponderOneInstance, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(TestInitiatorResponderOneInstance, cls).tearDownClass()
+
+    def setUp(self):
+        super(TestInitiatorResponderOneInstance, self).setUp()
+        # the sites A and B are the VRFs 10 and 20, the ends of the pipe pipe0
+        # are the wire between them, in the VRFs 30 and 40
+        # the interfaces stay in the tables, which go with the instance
+        for t in (10, 20, 30, 40):
+            VppIpTable(self, t, register=False).add_vpp_config()
+        self.create_loopback_interfaces(2)
+        for lo, table, addr in zip(
+            self.lo_interfaces, (10, 20), ("10.1.0.1", "10.2.0.1")
+        ):
+            lo.set_table_ip4(table)
+            lo.admin_up()
+            self.vapi.cli("set interface ip address %s %s/24" % (lo.name, addr))
+        for cmd in (
+            "pipe create",
+            "set interface state pipe0 up",
+            "set interface state pipe0.0 up",
+            "set interface state pipe0.1 up",
+            "set interface ip table pipe0.0 30",
+            "set interface ip table pipe0.1 40",
+            "set interface ip address pipe0.0 192.168.0.1/24",
+            "set interface ip address pipe0.1 192.168.0.2/24",
+        ):
+            self.vapi.cli(cmd)
+        sites = (
+            ("a", "b", "192.168.0.1", "192.168.0.2", 30, 10, "10.1.0.0", "10.2.0.0"),
+            ("b", "a", "192.168.0.2", "192.168.0.1", 40, 20, "10.2.0.0", "10.1.0.0"),
+        )
+        self.tunnels = []
+        for i, (me, peer, src, dst, outer, inner, lan, rlan) in enumerate(sites):
+            tun = VppIpIpTunInterface(
+                self, self.lo_interfaces[i], src, dst, table_id=outer
+            )
+            tun.add_vpp_config()
+            tun.set_table_ip4(inner)
+            tun.admin_up()
+            tun.set_unnumbered(self.lo_interfaces[i].sw_if_index)
+            self.tunnels.append(tun)
+            name = "to_%s" % peer
+            for cmd in (
+                "ikev2 profile add %s" % name,
+                "ikev2 profile set %s auth shared-key-mic string test-only-key" % name,
+                "ikev2 profile set %s id local fqdn %s.example.com" % (name, me),
+                "ikev2 profile set %s id remote fqdn %s.example.com" % (name, peer),
+                "ikev2 profile set %s traffic-selector local ip-range %s - %s.255 "
+                "port-range 0 - 65535 protocol 0" % (name, lan, lan[:-2]),
+                "ikev2 profile set %s traffic-selector remote ip-range %s - %s.255 "
+                "port-range 0 - 65535 protocol 0" % (name, rlan, rlan[:-2]),
+                "ikev2 profile set %s tunnel %s" % (name, tun.name),
+                "ip route add %s/24 table %u via %s" % (rlan, inner, tun.name),
+            ):
+                self.vapi.cli(cmd)
+        for cmd in (
+            "ikev2 profile set to_b responder pipe0.0 192.168.0.2",
+            "ikev2 profile set to_b ike-crypto-alg aes-gcm-16 256 ike-dh modp-2048",
+            "ikev2 profile set to_b esp-crypto-alg aes-gcm-16 256",
+        ):
+            self.vapi.cli(cmd)
+
+    def tearDown(self):
+        for p in ("to_b", "to_a"):
+            self.vapi.cli("ikev2 profile del %s" % p)
+        super(TestInitiatorResponderOneInstance, self).tearDown()
+
+    def authenticated_sas(self):
+        state = VppEnum.vl_api_ikev2_state_t.AUTHENTICATED
+        return [d.sa for d in self.vapi.ikev2_sa_v3_dump() if d.sa.state == state]
+
+    def test_one_instance(self):
+        """both ends of an IKE SA, the SPIs of the two are the same"""
+        self.vapi.cli("ikev2 initiate sa-init to_b")
+        # the exchanges run in the main loop, each API call lets it run
+        for _ in range(100):
+            if len(self.authenticated_sas()) == 2:
+                break
+            self.sleep(0.05)
+        sas = self.authenticated_sas()
+        self.assertEqual(len(sas), 2)
+        self.assertEqual({sa.profile_name for sa in sas}, {"to_a", "to_b"})
+        self.assertEqual(sas[0].ispi, sas[1].ispi)
+        self.assertEqual(sas[0].rspi, sas[1].rspi)
+        self.assertEqual(len(self.vapi.ipsec_sa_v5_dump()), 4)
+
+        out = self.vapi.cli("ping 10.2.0.1 source loop0 table-id 10 repeat 3")
+        self.assertIn("3 sent, 3 received", out)
+        # each of the four ESP SAs carries the 3 packets of one direction
+        for i in range(4):
+            self.assertIn("packets:3 ", self.vapi.cli("show ipsec sa %u" % i))
+
+
+class TestIkev2PerVrf(VppTestCase):
+    """test ikev2 - tenants in VRFs with the same addresses and IDs"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestIkev2PerVrf, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(TestIkev2PerVrf, cls).tearDownClass()
+
+    def setUp(self):
+        super(TestIkev2PerVrf, self).setUp()
+        # each tenant has a pipe, whose ends are the initiator and the
+        # responder in two VRFs, the tenants use the same addresses and IDs
+        # and only the traffic selectors of their profiles differ
+        self.tenants = (
+            (0, 30, 40, "10.1.0.0", "10.2.0.0"),
+            (1, 50, 60, "10.3.0.0", "10.4.0.0"),
+        )
+        for t in (30, 40, 50, 60):
+            VppIpTable(self, t, register=False).add_vpp_config()
+        for n, i_table, r_table, i_lan, r_lan in self.tenants:
+            for cmd in (
+                "pipe create",
+                "set interface state pipe%u up" % n,
+                "set interface state pipe%u.0 up" % n,
+                "set interface state pipe%u.1 up" % n,
+                "set interface ip table pipe%u.0 %u" % (n, i_table),
+                "set interface ip table pipe%u.1 %u" % (n, r_table),
+                "set interface ip address pipe%u.0 192.168.0.1/24" % n,
+                "set interface ip address pipe%u.1 192.168.0.2/24" % n,
+            ):
+                self.vapi.cli(cmd)
+            for name, me, peer, lan, rlan in (
+                ("init%u" % n, "a", "b", i_lan, r_lan),
+                ("resp%u" % n, "b", "a", r_lan, i_lan),
+            ):
+                for cmd in (
+                    "ikev2 profile add %s" % name,
+                    "ikev2 profile set %s auth shared-key-mic string test-only-key"
+                    % name,
+                    "ikev2 profile set %s id local fqdn %s.example.com" % (name, me),
+                    "ikev2 profile set %s id remote fqdn %s.example.com" % (name, peer),
+                    "ikev2 profile set %s traffic-selector local ip-range %s - "
+                    "%s.255 port-range 0 - 65535 protocol 0" % (name, lan, lan[:-2]),
+                    "ikev2 profile set %s traffic-selector remote ip-range %s - "
+                    "%s.255 port-range 0 - 65535 protocol 0" % (name, rlan, rlan[:-2]),
+                ):
+                    self.vapi.cli(cmd)
+            for cmd in (
+                "ikev2 profile set init%u responder pipe%u.0 192.168.0.2" % (n, n),
+                "ikev2 profile set init%u ike-crypto-alg aes-gcm-16 256 "
+                "ike-dh modp-2048" % n,
+                "ikev2 profile set init%u esp-crypto-alg aes-gcm-16 256" % n,
+            ):
+                self.vapi.cli(cmd)
+        self.vapi.cli("ikev2 profile set resp0 table-id 40")
+        self.vapi.cli("ikev2 profile set resp1 table-id 60")
+
+    def tearDown(self):
+        for n, _, _, _, _ in self.tenants:
+            for p in ("init%u" % n, "resp%u" % n):
+                self.vapi.cli("ikev2 profile del %s" % p)
+        super(TestIkev2PerVrf, self).tearDown()
+
+    def authenticated_sas(self):
+        state = VppEnum.vl_api_ikev2_state_t.AUTHENTICATED
+        return [d.sa for d in self.vapi.ikev2_sa_v3_dump() if d.sa.state == state]
+
+    def test_per_vrf(self):
+        """the responder takes the profile of the table of the peer"""
+        self.assertIn("table-id 40", self.vapi.cli("show ikev2 profile"))
+        self.vapi.cli("ikev2 initiate sa-init init0")
+        self.vapi.cli("ikev2 initiate sa-init init1")
+        # the exchanges run in the main loop, each API call lets it run
+        for _ in range(100):
+            if len(self.authenticated_sas()) == 4:
+                break
+            self.sleep(0.05)
+        sas = self.authenticated_sas()
+        self.assertEqual(
+            sorted(sa.profile_name for sa in sas), ["init0", "init1", "resp0", "resp1"]
+        )
+        self.assertEqual(len(self.vapi.ipsec_sa_v5_dump()), 8)
+
+        # the profiles have no tunnel, each end has a tunnel of its own in
+        # the table of its peer
+        tables = sorted(t.tunnel.table_id for t in self.vapi.ipip_tunnel_dump())
+        self.assertEqual(tables, [30, 40, 50, 60])
+
+
+@unittest.skipIf(
+    "ikev2" in config.excluded_plugins or "ipip" in config.excluded_plugins,
+    "Exclude tests requiring IKEv2 plugin and IPIP plugin",
+)
+class TestIkev2YamlConfig(VppYamlTestCase):
+    """the ikev2 section and the ikev2 key of the interfaces in a YAML config"""
+
+    @classmethod
+    def yaml_sections(cls):
+        return """
+interfaces:
+  lo0:
+    type: loopback
+    state: up
+    ip4: { address: 192.168.0.1/24 }
+  ipsec0:
+    type: ipsec
+    unnumbered: lo0
+    state: up
+    ikev2: { profile: site_b }
+router:
+  vrfs:
+    wire: { table-id: 7 }
+ikev2:
+  liveness-period: 10
+  profiles:
+    site_b:
+      vrf: wire
+      auth: { method: shared-key-mic, key: test-only-key }
+      local-id: { type: fqdn, data: site-a.example.com }
+      remote-id: { type: ip4-addr, data: 192.168.0.2 }
+      local-ts: { start-addr: 10.1.0.0, end-addr: 10.1.0.255 }
+      remote-ts: { start-addr: 10.2.0.0, end-addr: 10.2.0.255, protocol: 17 }
+      responder: { interface: lo0, address: 192.168.0.2 }
+      ike: { crypto-alg: aes-gcm-16, key-size: 256, dh: modp-2048 }
+      esp: { crypto-alg: aes-cbc, key-size: 128, integ-alg: sha1-96 }
+      lifetime: { seconds: 3600, jitter: 10, handover: 5 }
+"""
+
+    def test_yaml_config(self):
+        """a profile with all its settings and the tunnel it protects"""
+        out = self.vapi.cli("show ikev2 profile")
+        for s in (
+            "profile site_b",
+            "auth-method shared-key-mic auth data test-only-key",
+            "local id-type fqdn data site-a.example.com",
+            "remote id-type ip4-addr data 192.168.0.2",
+            "local traffic-selector addr 10.1.0.0 - 10.1.0.255 port 0 - 65535 protocol 0",
+            "remote traffic-selector addr 10.2.0.0 - 10.2.0.255 port 0 - 65535 protocol 17",
+            "protected tunnel ipsec0",
+            "responder lo0 192.168.0.2",
+            "ike-crypto-alg aes-gcm-16 256 ike-integ-alg none ike-dh modp-2048",
+            "esp-crypto-alg aes-cbc 128 esp-integ-alg sha1-96",
+            "lifetime 3600 jitter 10 handover 5",
+            "table-id 7",
+        ):
+            self.assertIn(s, out)
+
+
+@unittest.skipIf(
+    "ikev2" in config.excluded_plugins or "ipip" in config.excluded_plugins,
+    "Exclude tests requiring IKEv2 plugin and IPIP plugin",
+)
+class TestIkev2YamlConfigErrors(VppYamlBadConfigTestCase):
+    """the errors of the ikev2 section of a YAML config"""
+
+    def test_yaml_config_errors(self):
+        """profile names, references to profiles and settings which do not fit"""
+        tun = (
+            "interfaces:\n"
+            "  lo0: { type: loopback, ip4: { address: 192.168.0.1/24 } }\n"
+            "  ipsec0:\n"
+            "    type: ipsec\n"
+            "    ikev2: { profile: %s }\n"
+        )
+        cases = [
+            (
+                "ikev2: { profiles: { site-b: {} } }\n",
+                b"'site-b' is not a profile name, only letters, digits and '_'",
+            ),
+            (
+                tun % "nosuch" + "ikev2: { profiles: { site_b: {} } }\n",
+                b"protected by profile nosuch which does not exist",
+            ),
+            (
+                "ikev2: { profiles: { site_b: { vrf: nosuch } } }\n",
+                b"nosuch is not in router.vrfs",
+            ),
+            (
+                "ikev2: { profiles: { site_b: { initiate: true } } }\n",
+                b"responder is required to initiate",
+            ),
+            (
+                "ikev2: { profiles: { site_b: { auth: { method: shared-key-mic } } } }\n",
+                b"key or key-hex is required by the method",
+            ),
+            (
+                "ikev2:\n  profiles:\n    site_b:\n"
+                "      remote-id: { type: ip4-addr, data: 2001:db8::1 }\n",
+                b"is not an address of the identity type",
+            ),
+        ]
+        for text, marker in cases:
+            out = self.start_until(text, marker, plugins=("ikev2", "ipip"))
+            self.assertIn(marker, out)
 
 
 if __name__ == "__main__":

@@ -154,7 +154,9 @@ quic_quicly_notify_app_connected (quic_ctx_t *ctx, session_error_t err)
       QUIC_ERR ("failed to app_worker_init_connected");
       app_worker_connect_notify (app_wrk, 0, err, ctx->client_opaque);
       ctx->flags |= QUIC_F_NO_APP_SESSION;
+      segment_manager_dealloc_fifos (app_session->rx_fifo, app_session->tx_fifo);
       session_free (app_session);
+      ctx->c_s_index = QUIC_SESSION_INVALID;
       return -1;
     }
 
@@ -166,7 +168,9 @@ quic_quicly_notify_app_connected (quic_ctx_t *ctx, session_error_t err)
 					ctx->client_opaque)))
     {
       QUIC_ERR ("failed to notify app %d", err);
-      session_free (session_get (ctx->c_s_index, ctx->c_thread_index));
+      segment_manager_dealloc_fifos (app_session->rx_fifo, app_session->tx_fifo);
+      session_free (app_session);
+      ctx->c_s_index = QUIC_SESSION_INVALID;
       ctx->flags |= QUIC_F_NO_APP_SESSION;
       return -1;
     }
@@ -754,6 +758,20 @@ const quicly_stream_callbacks_t quic_quicly_stream_callbacks = {
   .on_receive_reset = quic_quicly_on_receive_reset
 };
 
+static void
+quic_quicly_reject_stream (quicly_stream_t *stream)
+{
+  clib_mem_free (stream->data);
+  stream->data = 0;
+  stream->callbacks = &quicly_stream_noop_callbacks;
+  quic_quicly_get_worker_stats (vlib_get_thread_index ())->n_streams--;
+
+  if (quicly_stream_has_receive_side (quicly_is_client (stream->conn), stream->stream_id))
+    quicly_request_stop (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
+  if (quicly_stream_has_send_side (quicly_is_client (stream->conn), stream->stream_id))
+    quicly_reset_stream (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
+}
+
 quic_ctx_t *
 quic_quicly_get_conn_ctx (void *conn)
 {
@@ -773,6 +791,7 @@ static void
 quic_quicly_conn_app_init_failed (quic_ctx_t *ctx, const char *reason_phrase)
 {
   ctx->flags |= QUIC_F_NO_APP_SESSION;
+  ctx->conn_state = QUIC_CONN_STATE_ACTIVE_CLOSING;
   /* use 0 as error code because we can't pass quic transport error codes to
    * quicly */
   quicly_close (ctx->conn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0), reason_phrase);
@@ -816,8 +835,11 @@ quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
   rv = app_worker_init_accepted (quic_session);
   if (rv)
     {
-      QUIC_ERR ("Accept connection: failed to allocate fifos");
-      quic_quicly_conn_app_init_failed (ctx, "failed to allocate fifos");
+      QUIC_ERR ("Accept connection: failed to initialize app session %d", rv);
+      segment_manager_dealloc_fifos (quic_session->rx_fifo, quic_session->tx_fifo);
+      session_free (quic_session);
+      ctx->c_s_index = QUIC_SESSION_INVALID;
+      quic_quicly_conn_app_init_failed (ctx, "failed to initialize app session");
       return;
     }
 
@@ -830,6 +852,9 @@ quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
   if (rv)
     {
       QUIC_ERR ("Accept connection: failed to notify accept worker app");
+      segment_manager_dealloc_fifos (quic_session->rx_fifo, quic_session->tx_fifo);
+      session_free (quic_session);
+      ctx->c_s_index = QUIC_SESSION_INVALID;
       quic_quicly_conn_app_init_failed (ctx, "failed to notify app worker");
       return;
     }
@@ -899,20 +924,22 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
   quic_quicly_try_establish (qctx);
   /* ctx might be invalidated */
   qctx = quic_quicly_get_conn_ctx (stream->conn);
+  sctx = quic_quicly_get_quic_ctx (sctx_id, thread_index);
   QUIC_DBG (2, "qctx->c_s_index %u, qctx->c_c_index %u", qctx->c_s_index,
 	    qctx->c_c_index);
 
-  if (qctx->c_s_index == QUIC_SESSION_INVALID)
+  if (qctx->c_s_index == QUIC_SESSION_INVALID || (qctx->flags & QUIC_F_NO_APP_SESSION))
     {
       QUIC_DBG (2, "Invalid session index on quic c_index %u",
 		qctx->c_c_index);
+      quic_ctx_free (quic_quicly_main.qm, sctx);
+      quic_quicly_reject_stream (stream);
       return 0;
     }
   stream_session = session_alloc (qctx->c_thread_index);
   stream_session->flags |= SESSION_F_STREAM;
   QUIC_DBG (2, "ACCEPTED stream_session 0x%lx ctx %u",
 	    session_handle (stream_session), sctx_id);
-  sctx = quic_quicly_get_quic_ctx (sctx_id, qctx->c_thread_index);
   sctx->parent_app_wrk_id = qctx->parent_app_wrk_id;
   sctx->parent_app_id = qctx->parent_app_id;
   sctx->crypto_owner_app_wrk_id = qctx->crypto_owner_app_wrk_id;
@@ -952,14 +979,7 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
        * open would leave quicly's stream counts inconsistent */
       session_free (stream_session);
       quic_ctx_free (quic_quicly_main.qm, sctx);
-      clib_mem_free (stream->data);
-      stream->data = 0;
-      stream->callbacks = &quicly_stream_noop_callbacks;
-      quic_quicly_get_worker_stats (thread_index)->n_streams--;
-      if (quicly_stream_has_receive_side (quicly_is_client (stream->conn), stream->stream_id))
-	quicly_request_stop (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
-      if (quicly_stream_has_send_side (quicly_is_client (stream->conn), stream->stream_id))
-	quicly_reset_stream (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
+      quic_quicly_reject_stream (stream);
       return 0;
     }
   svm_fifo_add_want_deq_ntf (stream_session->rx_fifo,
@@ -1048,6 +1068,8 @@ static_always_inline int
 quic_quicly_crypto_ctx_get_or_init (quic_ctx_t *ctx)
 {
   quic_quicly_crypto_ctx_t *crctx = quic_quicly_crypto_context_get_or_alloc (ctx);
+  if (PREDICT_FALSE (!crctx))
+    return SESSION_E_INVALID;
   if (PREDICT_FALSE (!crctx->quicly_ctx.stream_open))
     {
       crctx->quicly_ctx.stream_open = &on_stream_open;
@@ -1544,7 +1566,12 @@ quic_quicly_connect (quic_ctx_t *ctx, u32 ctx_index,
 			ptls_iovec_init (NULL, 0), &hs_properties, NULL,
 			(void *) (((u64) ctx->c_thread_index) << 32 | (u64) ctx->c_c_index));
   ++qqm->next_cid[thread_index].master_id;
-  ASSERT (ret == 0);
+  if (PREDICT_FALSE (ret))
+    {
+      quic_quicly_notify_app_connected (ctx, SESSION_E_TLS_HANDSHAKE);
+      quic_quicly_connection_delete (ctx);
+      return 0;
+    }
 
   conn = ctx->conn;
 
@@ -1737,19 +1764,21 @@ quic_quicly_format_connection_stats (u8 *s, va_list *args)
 
 static_always_inline quic_quicly_rx_error_t
 quic_quicly_receive_a_packet (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
-			      struct sockaddr *src_addr, u8 is_vpp_crypto, u8 try_establish)
+			      struct sockaddr *src_addr, u8 *plaintext, u8 try_establish)
 {
+  quicly_decoded_packet_t decrypted, *packet = &pctx->packet;
+
   QUIC_DBG (2, "ctx_index %u, thread_index %u, vpp_crypto %u, try_establish %u", ctx->c_c_index,
-	    ctx->c_thread_index, is_vpp_crypto, try_establish);
+	    ctx->c_thread_index, plaintext != 0, try_establish);
 
   ASSERT (ctx->conn);
 
   u32 ctx_index = ctx->c_c_index;
   clib_thread_index_t thread_index = ctx->c_thread_index;
-  if (is_vpp_crypto)
-    quic_quicly_crypto_decrypt_packet (ctx, pctx);
+  if (plaintext && quic_quicly_crypto_decrypt_packet (ctx, packet, &decrypted, plaintext))
+    packet = &decrypted;
 
-  quicly_error_t rv = quicly_receive (ctx->conn, NULL, src_addr, &pctx->packet);
+  quicly_error_t rv = quicly_receive (ctx->conn, NULL, src_addr, packet);
   ctx = quic_quicly_get_quic_ctx (ctx_index, thread_index);
   /* bail out if fatal error */
   if (rv == QUICLY_ERROR_STATE_EXHAUSTION || rv == PTLS_ERROR_NO_MEMORY)
@@ -1790,14 +1819,18 @@ static quic_quicly_rx_error_t
 quic_quicly_rx_state_ready_vpp_crypto (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
 				       struct sockaddr *src_addr)
 {
-  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 1, 0);
+  u8 plaintext[QUIC_MAX_PACKET_SIZE];
+
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, plaintext, 0);
 }
 
 static quic_quicly_rx_error_t
 quic_quicly_rx_state_handshake_vpp_crypto (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
 					   struct sockaddr *src_addr)
 {
-  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 1, 1);
+  u8 plaintext[QUIC_MAX_PACKET_SIZE];
+
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, plaintext, 1);
 }
 
 static_always_inline int

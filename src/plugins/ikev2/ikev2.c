@@ -14,6 +14,7 @@
 #include <vnet/udp/udp.h>
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/ipsec/ipsec_tun.h>
+#include <vnet/fib/fib_table.h>
 #include <plugins/ikev2/ikev2.h>
 #include <plugins/ikev2/ikev2_priv.h>
 #include <plugins/dns/dns.h>
@@ -497,16 +498,27 @@ static void
 ikev2_delete_sa (ikev2_sa_t *sa)
 {
   ikev2_main_t *km = &ikev2_main;
+  u64 spi = ikev2_sa_local_spi (sa);
   uword *p;
 
   ikev2_sa_free_all_vec (sa);
 
-  p = hash_get (km->sa_by_rspi, sa->rspi);
+  p = hash_get (km->sa_by_local_spi, spi);
   if (p)
     {
-    hash_unset (km->sa_by_rspi, sa->rspi);
-    pool_put (km->sas, sa);
+      hash_unset (km->sa_by_local_spi, spi);
+      pool_put (km->sas, sa);
     }
+}
+
+/* SPIs are chosen by each side and identify its SAs, also when both ends
+   of an IKE SA are in this instance */
+static int
+ikev2_local_spi_is_free (u64 spi)
+{
+  ikev2_main_t *km = &ikev2_main;
+
+  return spi && !hash_get (km->sa_by_local_spi, spi) && !hash_get (km->sa_by_ispi, spi);
 }
 
 static ikev2_generate_sa_error_t
@@ -536,8 +548,9 @@ ikev2_generate_sa_init_data (ikev2_sa_t * sa)
 
   if (sa->is_initiator)
     {
-      /* generate rspi */
-      RAND_bytes ((u8 *) & sa->ispi, 8);
+      do
+	RAND_bytes ((u8 *) &sa->ispi, 8);
+      while (!ikev2_local_spi_is_free (sa->ispi));
 
       /* generate nonce */
       sa->i_nonce = vec_new (u8, IKEV2_NONCE_SIZE);
@@ -545,8 +558,9 @@ ikev2_generate_sa_init_data (ikev2_sa_t * sa)
     }
   else
     {
-      /* generate rspi */
-      RAND_bytes ((u8 *) & sa->rspi, 8);
+      do
+	RAND_bytes ((u8 *) &sa->rspi, 8);
+      while (!ikev2_local_spi_is_free (sa->rspi));
 
       /* generate nonce */
       sa->r_nonce = vec_new (u8, vec_len (sa->i_nonce));
@@ -577,6 +591,7 @@ ikev2_complete_sa_data (ikev2_sa_t * sa, ikev2_sa_t * sai)
   ip_address_copy (&sa->iaddr, &sai->iaddr);
   ip_address_copy (&sa->raddr, &sai->raddr);
   sa->is_initiator = sai->is_initiator;
+  sa->profile_initiated = sai->profile_initiated;
   sa->i_id.type = sai->i_id.type;
   sa->r_id.type = sai->r_id.type;
   sa->profile_index = sai->profile_index;
@@ -1295,6 +1310,21 @@ ikev2_is_id_equal (const ikev2_id_t *i1, const ikev2_id_t *i2)
   return 1;
 }
 
+static fib_protocol_t
+ikev2_sa_fib_proto (const ikev2_sa_t *sa)
+{
+  return ip_addr_version (&sa->iaddr) == AF_IP4 ? FIB_PROTOCOL_IP4 : FIB_PROTOCOL_IP6;
+}
+
+/* the FIB of the peer of the SA, the one of the interface it is reached on */
+static u32
+ikev2_sa_fib_index (const ikev2_sa_t *sa)
+{
+  if (sa->sw_if_index == ~0)
+    return 0;
+  return fib_table_get_index_for_sw_if_index (ikev2_sa_fib_proto (sa), sa->sw_if_index);
+}
+
 static void
 ikev2_initial_contact_cleanup_internal (ikev2_sa_t *sa)
 {
@@ -1302,10 +1332,14 @@ ikev2_initial_contact_cleanup_internal (ikev2_sa_t *sa)
   ikev2_sa_t *tmp;
   u32 i, *delete = 0;
 
-  /* find old IKE SAs with the same authenticated identity */
+  /* find old IKE SAs with the same authenticated identity, which identifies
+     a peer in the table it is reached in */
   pool_foreach (tmp, km->sas)
     {
       if (!ikev2_is_id_equal (&tmp->i_id, &sa->i_id) || !ikev2_is_id_equal (&tmp->r_id, &sa->r_id))
+	continue;
+
+      if (ikev2_sa_fib_index (tmp) != ikev2_sa_fib_index (sa))
 	continue;
 
       if (sa->rspi != tmp->rspi)
@@ -1736,6 +1770,28 @@ ikev2_complete_sa_rekey (ikev2_sa_t *sa_new, ikev2_sa_t *sa_old, ikev2_sa_rekey_
   sa_new->i_id.data = vec_dup (sa_old->i_id.data);
   sa_new->r_id.data = vec_dup (sa_old->r_id.data);
 
+  /* RFC 7296 section 2.18: the peer, which initiated the rekey, is the
+     original initiator of the new IKE SA, and its Child SAs are stored
+     relative to it */
+  if (sa_new->is_initiator)
+    {
+      ikev2_child_sa_t *c;
+
+      sa_new->is_initiator = 0;
+      CLIB_SWAP (sa_new->iaddr, sa_new->raddr);
+      CLIB_SWAP (sa_new->i_auth, sa_new->r_auth);
+      CLIB_SWAP (sa_new->i_id, sa_new->r_id);
+      vec_foreach (c, sa_new->childs)
+	{
+	  CLIB_SWAP (c->i_proposals, c->r_proposals);
+	  CLIB_SWAP (c->tsi, c->tsr);
+	  CLIB_SWAP (c->sk_ai, c->sk_ar);
+	  CLIB_SWAP (c->sk_ei, c->sk_er);
+	  CLIB_SWAP (c->salt_ei, c->salt_er);
+	}
+    }
+
+  sa_old->profile_initiated = 0;
   sa_old->is_tun_itf_set = 0;
   sa_old->tun_itf = ~0;
   sa_old->old_id_expiration = 0;
@@ -1760,6 +1816,10 @@ ikev2_process_sa_rekey (ikev2_sa_t *sa_new, ikev2_sa_t *sa_old,
 
   sa_new->r_proposals =
     ikev2_select_proposal (sa_new->i_proposals, IKEV2_PROTOCOL_IKE);
+
+  /* the responder SPI of the new IKE SA is the one of this side */
+  while (sa_new->r_proposals && !ikev2_local_spi_is_free (sa_new->r_proposals[0].spi))
+    RAND_bytes ((u8 *) &sa_new->r_proposals[0].spi, sizeof (sa_new->r_proposals[0].spi));
 
   tr = ikev2_sa_get_td_for_type (sa_new->r_proposals, IKEV2_TRANSFORM_TYPE_DH);
   if (!tr || tr->dh_type != sa_new->dh_group)
@@ -1928,7 +1988,7 @@ ikev2_process_create_child_sa_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t
 	 earlier attempt must not discard the record of a retry. A valid error
 	 Notify is a handled response, not a malformed packet, and needs no
 	 reply. */
-      if (ike_hdr_is_response (ike) && sa->is_initiator)
+      if (ike_hdr_is_response (ike))
 	{
 	  if (vec_len (sa->rekey) && clib_net_to_host_u32 (ike->msgid) == sa->rekey[0].msg_id)
 	    vec_reset_length (sa->rekey);
@@ -2037,7 +2097,7 @@ ikev2_process_create_child_sa_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t
 	  rekey->use_transport_mode = use_transport_mode;
 	}
     }
-  else if (sa->is_initiator)
+  else if (ike_hdr_is_response (ike))
     {
       rekey = sa->rekey;
       if (vec_len (rekey) == 0)
@@ -2051,14 +2111,44 @@ ikev2_process_create_child_sa_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t
       rekey->tsi = tsi;
       rekey->tsr = tsr;
       rekey->use_transport_mode = use_transport_mode;
-      /* update Nr */
-      vec_reset_length (sa->r_nonce);
-      vec_add (sa->r_nonce, nonce, nonce_len);
+      if (sa->is_initiator)
+	{
+	  vec_reset_length (sa->r_nonce);
+	  vec_add (sa->r_nonce, nonce, nonce_len);
+	}
+      else
+	{
+	  /* the KEYMAT follows the roles of this exchange, which this side,
+	     the responder of the IKE SA, initiated */
+	  peer->keys.i_nonce = vec_dup (sa->r_nonce);
+	  vec_add (peer->keys.r_nonce, nonce, nonce_len);
+	}
       child_sa = ikev2_sa_get_child (sa, rekey->ispi, IKEV2_PROTOCOL_ESP, 1);
       if (child_sa)
 	{
 	  child_sa->rekey_retries = 0;
 	}
+    }
+  else if (vec_len (sa->rekey))
+    {
+      /* RFC 7296 section 2.25: a request while a Child SA rekey of this side
+	 is in progress is refused, the peer retries */
+      peer->child.protocol_id = proposal->protocol_id;
+      peer->child.notify_type = IKEV2_NOTIFY_MSG_TEMPORARY_FAILURE;
+      ikev2_sa_free_proposal_vector (&proposal);
+      vec_free (tsi);
+      vec_free (tsr);
+    }
+  else if (proposal[0].protocol_id == IKEV2_PROTOCOL_IKE)
+    {
+      /* RFC 7296 section 2.18: either side rekeys the IKE SA */
+      ikev2_sa_rekey_t *sa_rekey;
+      if (tsi || tsr)
+	goto cleanup_and_exit;
+      sar.i_proposals = proposal;
+      vec_add (sar.i_nonce, nonce, nonce_len);
+      vec_add2 (sa->sa_rekey, sa_rekey, 1);
+      ikev2_process_sa_rekey (&sar, sa, sa_rekey);
     }
   else
     {
@@ -2093,16 +2183,6 @@ ikev2_process_create_child_sa_req (vlib_main_t *vm, ikev2_sa_t *sa, ike_header_t
 	      vec_free (tsr);
 	      vec_free (tsi);
 	    }
-	}
-      else if (proposal[0].protocol_id == IKEV2_PROTOCOL_IKE)
-	{
-	  ikev2_sa_rekey_t *sa_rekey;
-	  if (tsi || tsr)
-	    goto cleanup_and_exit;
-	  sar.i_proposals = proposal;
-	  vec_add (sar.i_nonce, nonce, nonce_len);
-	  vec_add2 (sa->sa_rekey, sa_rekey, 1);
-	  ikev2_process_sa_rekey (&sar, sa, sa_rekey);
 	}
       else
 	{
@@ -2207,6 +2287,14 @@ ikev2_match_profile (const ikev2_profile_t *p, const ikev2_id_t *id_loc,
   return 1;
 }
 
+/* a profile with a table only takes the peers in it */
+static int
+ikev2_profile_in_sa_table (const ikev2_profile_t *p, const ikev2_sa_t *sa)
+{
+  return p->table_id == ~0 ||
+	 fib_table_find (ikev2_sa_fib_proto (sa), p->table_id) == ikev2_sa_fib_index (sa);
+}
+
 static int
 ikev2_ts_cmp (ikev2_ts_t * ts1, ikev2_ts_t * ts2)
 {
@@ -2244,7 +2332,12 @@ ikev2_sa_match_ts (ikev2_sa_t * sa)
         id_loc = &sa->r_id;
       }
 
-    if (!ikev2_match_profile (p, id_loc, id_rem, sa->is_initiator))
+    /* an initiator takes the profile it started the exchange with */
+    if (sa->is_initiator && p - km->profiles != sa->profile_index)
+      continue;
+
+    if (!ikev2_profile_in_sa_table (p, sa) ||
+	!ikev2_match_profile (p, id_loc, id_rem, sa->is_initiator))
       continue;
 
     sa->profile_index = p - km->profiles;
@@ -2315,6 +2408,9 @@ ikev2_select_profile (vlib_main_t *vm, ikev2_main_t *km, ikev2_sa_t *sa,
       /* an initiator authenticates the responder against the profile it
        * started the exchange with, not against any profile that matches */
       if (sa->is_initiator && p - km->profiles != sa->profile_index)
+	continue;
+
+      if (!ikev2_profile_in_sa_table (p, sa))
 	continue;
 
       if (!ikev2_match_profile (p, id_loc, id_rem, sa->is_initiator))
@@ -2581,6 +2677,7 @@ typedef struct
   u16 src_port;
   u16 dst_port;
   u32 anti_replay_window_size;
+  u32 fib_index;
   int status;
 } ikev2_add_ipsec_tunnel_args_t;
 
@@ -2591,12 +2688,15 @@ ikev2_add_tunnel_from_main (ikev2_add_ipsec_tunnel_args_t * a)
   u32 sw_if_index;
   int rv = 0;
   u8 created_ipip = 0;
+  fib_protocol_t fproto =
+    ip_addr_version (&a->local_ip) == AF_IP4 ? FIB_PROTOCOL_IP4 : FIB_PROTOCOL_IP6;
+  u32 table_id = fib_table_get_table_id (a->fib_index, fproto);
   tunnel_t tun_in = {
     .t_flags = TUNNEL_FLAG_NONE,
     .t_encap_decap_flags = TUNNEL_ENCAP_DECAP_FLAG_NONE,
     .t_dscp = 0,
     .t_mode = TUNNEL_MODE_P2P,
-    .t_table_id = 0,
+    .t_table_id = table_id,
     .t_hop_limit = 255,
     .t_src = a->remote_ip,
     .t_dst = a->local_ip,
@@ -2606,7 +2706,7 @@ ikev2_add_tunnel_from_main (ikev2_add_ipsec_tunnel_args_t * a)
     .t_encap_decap_flags = TUNNEL_ENCAP_DECAP_FLAG_NONE,
     .t_dscp = 0,
     .t_mode = TUNNEL_MODE_P2P,
-    .t_table_id = 0,
+    .t_table_id = table_id,
     .t_hop_limit = 255,
     .t_src = a->local_ip,
     .t_dst = a->remote_ip,
@@ -2615,9 +2715,9 @@ ikev2_add_tunnel_from_main (ikev2_add_ipsec_tunnel_args_t * a)
   if (~0 == a->sw_if_index)
     {
       /* no tunnel associated with the SA/profile - create a new one */
-      rv = km->ipip_add_tunnel_fn_ptr (IPIP_TRANSPORT_IP4, ~0, &ip_addr_46 (&a->local_ip),
-				       &ip_addr_46 (&a->remote_ip), 0, TUNNEL_ENCAP_DECAP_FLAG_NONE,
-				       IP_DSCP_CS0, TUNNEL_MODE_P2P, &sw_if_index);
+      rv = km->ipip_add_tunnel_fn_ptr (
+	IPIP_TRANSPORT_IP4, ~0, &ip_addr_46 (&a->local_ip), &ip_addr_46 (&a->remote_ip),
+	a->fib_index, TUNNEL_ENCAP_DECAP_FLAG_NONE, IP_DSCP_CS0, TUNNEL_MODE_P2P, &sw_if_index);
       created_ipip = rv == 0;
 
       if (rv == VNET_API_ERROR_IF_ALREADY_EXISTS)
@@ -2991,7 +3091,7 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa, ikev2_child_sa_t
       a.src_port = sa->ipsec_over_udp_port;
     }
 
-  if (sa->is_initiator && sa->profile_index != ~0)
+  if (sa->profile_initiated && sa->profile_index != ~0)
     p = pool_elt_at_index (km->profiles, sa->profile_index);
 
   if (p && p->lifetime)
@@ -3078,6 +3178,7 @@ ikev2_create_tunnel_interface (vlib_main_t *vm, ikev2_sa_t *sa, ikev2_child_sa_t
   child->remote_sa_id = a.remote_sa_id = remote_sa_id;
 
   a.sw_if_index = (sa->is_tun_itf_set ? sa->tun_itf : ~0);
+  a.fib_index = ikev2_sa_fib_index (sa);
   a.ipsec_over_udp_port = sa->ipsec_over_udp_port;
 
   vlib_rpc_call_main_thread (ikev2_add_tunnel_from_main, (u8 *) &a, sizeof (a));
@@ -3105,6 +3206,7 @@ typedef struct
   u32 local_sa_id;
   u32 survivor_local_sa_id;
   u32 sw_if_index;
+  u32 fib_index;
   int status;
 } ikev2_del_ipsec_tunnel_args_t;
 
@@ -3121,7 +3223,7 @@ ikev2_del_tunnel_from_main (ikev2_del_ipsec_tunnel_args_t *a)
 	.src = a->local_ip,
 	.dst = a->remote_ip,
 	.transport = IPIP_TRANSPORT_IP4,
-	.fib_index = 0,
+	.fib_index = a->fib_index,
       };
       sw_if_index = ipip_sw_if_index = km->ipip_tunnel_db_find_sw_if_index_fn_ptr (&key);
     }
@@ -3222,6 +3324,7 @@ ikev2_delete_tunnel_interface (vnet_main_t *vnm, ikev2_sa_t *sa, ikev2_child_sa_
 	break;
       }
   a.sw_if_index = (sa->is_tun_itf_set ? sa->tun_itf : ~0);
+  a.fib_index = ikev2_sa_fib_index (sa);
 
   vlib_rpc_call_main_thread (ikev2_del_tunnel_from_main, (u8 *) &a, sizeof (a));
   if (a.status)
@@ -3526,21 +3629,23 @@ ikev2_generate_message (vlib_main_t *vm, vlib_buffer_t *b, ikev2_sa_t *sa, ike_h
 	      ikev2_add_create_child_resp (&peer->keys, &peer->child, chain);
 	    }
 	}
-      else if (sa->is_initiator)
+      else if (ike_hdr_is_request (ike))
 	{
-
+	  /* the request of a Child SA rekey of this side, in either role of
+	     the IKE SA, carries the SPI, nonce and TS of this side first */
 	  ikev2_sa_proposal_t *proposals = (ikev2_sa_proposal_t *) user;
+	  ikev2_child_sa_t *c = &sa->childs[0];
 	  ikev2_notify_t notify;
 	  u8 *data = vec_new (u8, 4);
 	  clib_memset (&notify, 0, sizeof (notify));
 	  notify.protocol_id = IKEV2_PROTOCOL_ESP;
-	  notify.spi = sa->childs[0].i_proposals->spi;
+	  notify.spi = sa->is_initiator ? c->i_proposals->spi : c->r_proposals->spi;
 	  *(u32 *) data = clib_host_to_net_u32 (notify.spi);
 
 	  ikev2_payload_add_sa (chain, proposals, 0);
-	  ikev2_payload_add_nonce (chain, sa->i_nonce);
-	  ikev2_payload_add_ts (chain, sa->childs[0].tsi, IKEV2_PAYLOAD_TSI);
-	  ikev2_payload_add_ts (chain, sa->childs[0].tsr, IKEV2_PAYLOAD_TSR);
+	  ikev2_payload_add_nonce (chain, sa->is_initiator ? sa->i_nonce : sa->r_nonce);
+	  ikev2_payload_add_ts (chain, sa->is_initiator ? c->tsi : c->tsr, IKEV2_PAYLOAD_TSI);
+	  ikev2_payload_add_ts (chain, sa->is_initiator ? c->tsr : c->tsi, IKEV2_PAYLOAD_TSR);
 	  ikev2_payload_add_notify_2 (chain, IKEV2_NOTIFY_MSG_REKEY_SA, data,
 				      &notify);
 	  if (ikev2_transport_mode_capable (sa))
@@ -3693,9 +3798,8 @@ ikev2_retransmit_sa_init_one (ikev2_sa_t * sa, ike_header_t * ike,
   ike_header_t *tmp;
   u8 payload = ike->nextpayload;
 
-  if (sa->ispi != clib_net_to_host_u64 (ike->ispi) ||
-      ip_address_cmp (&sa->iaddr, &iaddr) ||
-      ip_address_cmp (&sa->raddr, &raddr))
+  if (sa->is_initiator || sa->ispi != clib_net_to_host_u64 (ike->ispi) ||
+      ip_address_cmp (&sa->iaddr, &iaddr) || ip_address_cmp (&sa->raddr, &raddr))
     {
       return 0;
     }
@@ -4042,7 +4146,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 
       /* Only the manager retries a retained SA: unauthenticated packets must
 	 not drive repeated cleanup under the worker barrier. */
-      uword *retained = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+      uword *retained = hash_get (km->sa_by_local_spi, ikev2_hdr_local_spi (ike0));
       if (retained && pool_elt_at_index (km->sas, retained[0])->state == IKEV2_STATE_DELETED)
 	{
 	  vlib_node_increment_counter (vm, node->node_index, IKEV2_ERROR_IKE_REQ_IGNORE, 1);
@@ -4118,7 +4222,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 		      pool_get (km->sas, sa0);
 		      clib_memcpy_fast (sa0, &sa, sizeof (*sa0));
 		      ikev2_init_sa (vm, sa0);
-		      hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
+		      hash_set (km->sa_by_local_spi, sa0->rspi, sa0 - km->sas);
 		    }
 		  else
 		    {
@@ -4188,7 +4292,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 		  /* add SA to the pool */
 		  pool_get (km->sas, sa0);
 		  clib_memcpy_fast (sa0, &sa, sizeof (*sa0));
-		  hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
+		  hash_set (km->sa_by_local_spi, sa0->ispi, sa0 - km->sas);
 		}
 	      else
 		{
@@ -4199,7 +4303,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
       else if (ike0->exchange == IKEV2_EXCHANGE_IKE_AUTH)
 	{
 	  uword *p;
-	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_local_spi, ikev2_hdr_local_spi (ike0));
 	  if (p)
 	    {
 	      sa0 = pool_elt_at_index (km->sas, p[0]);
@@ -4231,7 +4335,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	      if (sa0->state == IKEV2_STATE_AUTHENTICATED)
 		{
 		  ikev2_initial_contact_cleanup (sa0);
-		  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+		  p = hash_get (km->sa_by_local_spi, ikev2_hdr_local_spi (ike0));
 		  ikev2_sa_match_ts (sa0);
 		  if (sa0->state != IKEV2_STATE_TS_UNACCEPTABLE &&
 		      ikev2_create_tunnel_interface (vm, sa0, &sa0->childs[0], p[0], 0, 0, 0, 0, 0,
@@ -4271,7 +4375,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
       else if (ike0->exchange == IKEV2_EXCHANGE_INFORMATIONAL)
 	{
 	  uword *p;
-	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_local_spi, ikev2_hdr_local_spi (ike0));
 	  if (p)
 	    {
 	      sa0 = pool_elt_at_index (km->sas, p[0]);
@@ -4366,7 +4470,7 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
       else if (ike0->exchange == IKEV2_EXCHANGE_CREATE_CHILD_SA)
 	{
 	  uword *p;
-	  p = hash_get (km->sa_by_rspi, clib_net_to_host_u64 (ike0->rspi));
+	  p = hash_get (km->sa_by_local_spi, ikev2_hdr_local_spi (ike0));
 	  if (p)
 	    {
 	      sa0 = pool_elt_at_index (km->sas, p[0]);
@@ -4415,6 +4519,9 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	      if (rekey)
 		{
 		  u8 install_failed = 0;
+		  /* the exchange was initiated by the responder of the IKE SA, the
+		     Child SA is stored relative to the initiator of the IKE SA */
+		  ikev2_sa_t *exchange = vec_len (peer.keys.i_nonce) ? &peer.keys : 0;
 		  if (!rekey->notify_type && rekey->protocol_id != IKEV2_PROTOCOL_IKE)
 		    {
 		      u32 old_local_sa_id = 0, old_remote_sa_id = 0;
@@ -4438,18 +4545,15 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 			  old_local_sa_id = child->local_sa_id;
 			  old_remote_sa_id = child->remote_sa_id;
 			}
-		      replacement.r_proposals =
-			peer.child.protocol_id ? rekey->i_proposal : rekey->r_proposal;
-		      replacement.i_proposals =
-			peer.child.protocol_id ? rekey->r_proposal : rekey->i_proposal;
-		      replacement.tsi = peer.child.protocol_id ? rekey->tsr : rekey->tsi;
-		      replacement.tsr = peer.child.protocol_id ? rekey->tsi : rekey->tsr;
+		      replacement.r_proposals = exchange ? rekey->i_proposal : rekey->r_proposal;
+		      replacement.i_proposals = exchange ? rekey->r_proposal : rekey->i_proposal;
+		      replacement.tsi = exchange ? rekey->tsr : rekey->tsi;
+		      replacement.tsr = exchange ? rekey->tsi : rekey->tsr;
 		      replacement.use_transport_mode = rekey->use_transport_mode;
 		      ikev2_state_t previous_state = sa0->state;
 		      int install_rv = ikev2_create_tunnel_interface (
 			vm, sa0, &replacement, p[0], replace_index, !peer.additional_child,
-			rekey->kex, old_local_sa_id, old_remote_sa_id,
-			peer.child.protocol_id ? &peer.keys : 0);
+			rekey->kex, old_local_sa_id, old_remote_sa_id, exchange);
 		      if (install_rv)
 			{
 			  sa0->state = previous_state;
@@ -4534,10 +4638,10 @@ ikev2_node_internal (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 		      clib_memcpy_fast (tmp, sa0, sizeof (*tmp));
 		      sar = sa0;
 		      sa0 = tmp;
-		      hash_set (km->sa_by_rspi, sa0->rspi, sa0 - km->sas);
-		      p = hash_get (km->sa_by_rspi, sa0->rspi);
+		      hash_set (km->sa_by_local_spi, ikev2_sa_local_spi (sa0), sa0 - km->sas);
+		      p = hash_get (km->sa_by_local_spi, ikev2_sa_local_spi (sa0));
 		      ikev2_complete_sa_rekey (sar, sa0, &sa0->sa_rekey[0]);
-		      hash_set (km->sa_by_rspi, sar->rspi, sar - km->sas);
+		      hash_set (km->sa_by_local_spi, ikev2_sa_local_spi (sar), sar - km->sas);
 		    }
 		  if (ike_hdr_is_response (ike0))
 		    {
@@ -5053,12 +5157,12 @@ delete_sa:
   if (rv)
     return rv;
 
-  u64 rspi = sa->rspi;
+  u64 spi = ikev2_sa_local_spi (sa);
   ikev2_sa_free_all_vec (sa);
-  uword *p = hash_get (km->sa_by_rspi, rspi);
+  uword *p = hash_get (km->sa_by_local_spi, spi);
   if (p)
     {
-      hash_unset (km->sa_by_rspi, rspi);
+      hash_unset (km->sa_by_local_spi, spi);
       pool_put (km->sas, sa);
     }
   return 0;
@@ -5180,6 +5284,7 @@ ikev2_add_del_profile (vlib_main_t * vm, u8 * name, int is_add)
       p->ipsec_over_udp_port = IPSEC_UDP_PORT_NONE;
       p->responder.sw_if_index = ~0;
       p->tun_itf = ~0;
+      p->table_id = ~0;
       uword index = p - km->profiles;
       mhash_set_mem (&km->profile_index_by_name, name, &index, 0);
 
@@ -5495,6 +5600,18 @@ ikev2_set_profile_ipsec_udp_port (vlib_main_t * vm, u8 * name, u16 port,
 }
 
 clib_error_t *
+ikev2_set_profile_table (vlib_main_t *vm, u8 *name, u32 table_id)
+{
+  ikev2_profile_t *p = ikev2_profile_index_by_name (name);
+
+  if (!p)
+    return clib_error_return (0, "unknown profile %v", name);
+
+  p->table_id = table_id;
+  return 0;
+}
+
+clib_error_t *
 ikev2_set_profile_udp_encap (vlib_main_t * vm, u8 * name)
 {
   ikev2_profile_t *p = ikev2_profile_index_by_name (name);
@@ -5675,6 +5792,7 @@ ikev2_initiate_sa_init (vlib_main_t * vm, u8 * name)
   ikev2_sa_free_proposal_vector (&proposals);
 
   sa.is_initiator = 1;
+  sa.profile_initiated = 1;
   sa.profile_index = p - km->profiles;
   sa.state = IKEV2_STATE_SA_INIT;
   sa.tun_itf = p->tun_itf;
@@ -5972,11 +6090,12 @@ static void
 ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
 			       ikev2_child_sa_t * csa)
 {
-  /* Create the Initiator request for create child SA */
+  /* the request of this side, in either role of the IKE SA */
   ike_header_t *ike0;
   vlib_buffer_t *b0;
   u32 bi0 = 0;
   int len;
+  u8 *nonce = sa->is_initiator ? sa->i_nonce : sa->r_nonce;
 
   bi0 = ikev2_get_new_ike_header_buff (vm, &b0);
   if (!bi0)
@@ -5985,9 +6104,16 @@ ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
       return;
     }
 
+  /* RFC 7296 section 2.10: every exchange has a fresh nonce */
+  if (RAND_bytes (nonce, vec_len (nonce)) != 1)
+    {
+      vlib_buffer_free_one (vm, bi0);
+      return;
+    }
+
   ike0 = vlib_buffer_get_current (b0);
   ike0->version = IKE_VERSION_2;
-  ike0->flags = IKEV2_HDR_FLAG_INITIATOR;
+  ike0->flags = 0;
   ike0->exchange = IKEV2_EXCHANGE_CREATE_CHILD_SA;
   ike0->ispi = clib_host_to_net_u64 (sa->ispi);
   ike0->rspi = clib_host_to_net_u64 (sa->rspi);
@@ -5999,9 +6125,9 @@ ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
   vec_add2 (sa->rekey, rekey, 1);
   rekey->kex = 0;
   rekey->msg_id = clib_net_to_host_u32 (ike0->msgid);
-  ikev2_sa_proposal_t *proposals = vec_dup (csa->i_proposals);
+  ikev2_sa_proposal_t *proposals = vec_dup (sa->is_initiator ? csa->i_proposals : csa->r_proposals);
 
-  /*need new ispi */
+  /* new SPI of this side */
   RAND_bytes ((u8 *) & proposals[0].spi, sizeof (proposals[0].spi));
   proposals[0].spi &= 0xffffffff;
   rekey->spi = proposals[0].spi;
@@ -6012,8 +6138,12 @@ ikev2_rekey_child_sa_internal (vlib_main_t * vm, ikev2_sa_t * sa,
 
   if (ikev2_natt_active (sa))
     len = ikev2_insert_non_esp_marker (ike0, len);
-  ikev2_send_ike (vm, &sa->iaddr, &sa->raddr, bi0, len, ikev2_get_port (sa), sa->dst_port,
-		  sa->sw_if_index);
+  if (sa->is_initiator)
+    ikev2_send_ike (vm, &sa->iaddr, &sa->raddr, bi0, len, ikev2_get_port (sa), sa->dst_port,
+		    sa->sw_if_index);
+  else
+    ikev2_send_ike (vm, &sa->raddr, &sa->iaddr, bi0, len, ikev2_get_port (sa), sa->dst_port,
+		    sa->sw_if_index);
   vec_free (proposals);
 }
 
@@ -6060,7 +6190,7 @@ ikev2_initiate_rekey_child_sa (vlib_main_t * vm, u32 ispi)
 static int
 ikev2_sa_sw_if_match (ikev2_sa_t * sa, u32 sw_if_index)
 {
-  return (sa->sw_if_index == sw_if_index) && sa->is_initiator;
+  return (sa->sw_if_index == sw_if_index) && sa->profile_initiated;
 }
 
 static void
@@ -6206,7 +6336,7 @@ ikev2_mngr_process_del_old_remote_id (vlib_main_t *vm, ikev2_sa_t *sa)
 	.src = local_ip,
 	.dst = remote_ip,
 	.transport = IPIP_TRANSPORT_IP4,
-	.fib_index = 0,
+	.fib_index = ikev2_sa_fib_index (sa),
       };
       sw_if_index = km->ipip_tunnel_db_find_sw_if_index_fn_ptr (&key);
       if (INDEX_INVALID == sw_if_index)
@@ -6240,8 +6370,7 @@ ikev2_mngr_process_child_sa (vlib_main_t *vm, ikev2_sa_t *sa, ikev2_child_sa_t *
   if (sa->profile_index != ~0)
     p = pool_elt_at_index (km->profiles, sa->profile_index);
 
-  if (sa->is_initiator && p && csa->time_to_expiration
-      && now > csa->time_to_expiration)
+  if (sa->profile_initiated && p && csa->time_to_expiration && now > csa->time_to_expiration)
     {
       if (vec_len (sa->childs) != 1)
 	{
@@ -6342,10 +6471,10 @@ ikev2_mngr_process_ipsec_sa (vlib_main_t *vm, ipsec_sa_t *ipsec_sa)
   vlib_counter_t counts;
   ikev2_sa_t *sa;
 
-  /* Search for the SA and child SA */
+  /* Search for the SA and child SA, the inbound SPI is the one of this side */
   pool_foreach (sa, km->sas)
     {
-      fchild = ikev2_sa_get_child (sa, ipsec_sa->spi, IKEV2_PROTOCOL_ESP, 1);
+      fchild = ikev2_sa_get_child (sa, ipsec_sa->spi, IKEV2_PROTOCOL_ESP, sa->is_initiator);
       if (fchild)
 	{
 	  fsa = sa;
@@ -6355,7 +6484,7 @@ ikev2_mngr_process_ipsec_sa (vlib_main_t *vm, ipsec_sa_t *ipsec_sa)
   vlib_get_combined_counter (&ipsec_sa_counters,
 			     ipsec_sa->stat_index, &counts);
 
-  if (fsa && fsa->profile_index != ~0 && fsa->is_initiator)
+  if (fsa && fsa->profile_index != ~0 && fsa->profile_initiated)
     p = pool_elt_at_index (km->profiles, fsa->profile_index);
 
   if (fchild && p && p->lifetime_maxdata)
@@ -6595,11 +6724,11 @@ ikev2_mngr_process_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
 	  sa = pool_elt_at_index (km->sas, sai[0]);
 	  const u32 profile_index = sa->profile_index;
 	  const int reinitiate =
-	    (sa->is_initiator && profile_index != ~0 && sa->state != IKEV2_STATE_DELETED);
+	    (sa->profile_initiated && profile_index != ~0 && sa->state != IKEV2_STATE_DELETED);
 	  if (!ikev2_delete_all_childs (sa))
 	    {
 	      ikev2_sa_free_all_vec (sa);
-	      hash_unset (km->sa_by_rspi, sa->rspi);
+	      hash_unset (km->sa_by_local_spi, ikev2_sa_local_spi (sa));
 	      pool_put (km->sas, sa);
 	    }
 
@@ -6659,7 +6788,7 @@ ikev2_lazy_init (ikev2_main_t *km)
 #endif
 
   km->sa_by_ispi = hash_create (0, sizeof (uword));
-  km->sa_by_rspi = hash_create (0, sizeof (uword));
+  km->sa_by_local_spi = hash_create (0, sizeof (uword));
   km->sw_if_indices = hash_create (0, 0);
 
   km->punt_hdl = vlib_punt_client_register ("ikev2");

@@ -598,7 +598,14 @@ tls_app_session_cleanup (session_t * s, session_cleanup_ntf_t ntf)
     {
       /* Allow cleanup of tcp session */
       if (s->session_state == SESSION_STATE_TRANSPORT_DELETED)
-	session_close (s);
+	{
+	  /* Tcp went away while the app could not take more data. Unread records are lost, so
+	   * report a reset. The app keeps the data it already got */
+	  ctx = tls_ctx_get (s->opaque);
+	  if (ctx->flags & TLS_CONN_F_RX_RESCHEDULED)
+	    tls_ctx_transport_reset (ctx);
+	  session_close (s);
+	}
       return;
     }
 
@@ -663,6 +670,11 @@ tls_session_transport_closed_callback (session_t *ts)
   tls_ctx_t *ctx;
 
   ctx = tls_ctx_get_w_thread (ts->opaque, ts->thread_index);
+
+  /* Engines report the close once the app got all data still being read */
+  if (ctx->flags & TLS_CONN_F_RX_RESCHEDULED)
+    return;
+
   if (!(ctx->flags & TLS_CONN_F_NO_APP_SESSION))
     session_transport_closed_notify (&ctx->connection);
 }
@@ -784,12 +796,21 @@ tls_shutdown (u32 ctx_handle, clib_thread_index_t thread_index, u8 is_rx)
   if (PREDICT_FALSE (is_rx))
     return;
 
-  TLS_DBG (1, "Disconnecting %x", ctx_handle);
+  TLS_DBG (1, "Shutting down %x", ctx_handle);
 
   ctx = tls_ctx_get (ctx_handle);
-  ctx->flags |= TLS_CONN_F_APP_CLOSED;
+
+  /* Engines without half-close support close the connection */
+  if (!tls_vfts[ctx->tls_ctx_engine].ctx_app_shutdown)
+    {
+      ctx->flags |= TLS_CONN_F_APP_CLOSED;
+      tls_ctx_app_close (ctx);
+      return;
+    }
+
+  /* Only the write side closes. Keep delivering received data until the peer closes too */
   ctx->flags |= TLS_CONN_F_SHUTDOWN_TRANSPORT;
-  tls_ctx_app_close (ctx);
+  tls_ctx_app_shutdown (ctx);
 }
 
 void

@@ -104,6 +104,46 @@ log_one_line ()
   vec_reset_length (syslog_msg);
 }
 
+/* the sender of SIGTERM, logged by the main loop on its way out */
+static volatile pid_t unix_sigterm_pid;
+static volatile uid_t unix_sigterm_uid;
+static volatile int unix_sigterm_received;
+
+static clib_error_t *
+unix_sigterm_exit (vlib_main_t *vm)
+{
+  if (unix_sigterm_received)
+    {
+      syslog_msg = format (syslog_msg, "received SIGTERM from PID %d UID %d, exiting...",
+			   unix_sigterm_pid, unix_sigterm_uid);
+      log_one_line ();
+    }
+  return 0;
+}
+
+VLIB_MAIN_LOOP_EXIT_FUNCTION (unix_sigterm_exit);
+
+/* SIGTERM is not an error, it may come while the thread is in syslog () or
+ * holds the heap lock, so the handler only asks the main loop to exit */
+static void
+unix_sigterm_handler (siginfo_t *si)
+{
+  static const char early[] = "IGNORE early SIGTERM...\n";
+
+  if (unix_main.vlib_main && unix_main.vlib_main->main_loop_exit_set)
+    {
+      unix_sigterm_pid = si->si_pid;
+      unix_sigterm_uid = si->si_uid;
+      unix_sigterm_received = 1;
+      unix_main.vlib_main->main_loop_exit_now = 1;
+    }
+  else
+    {
+      /* nothing to do if stderr is gone */
+      ssize_t __clib_unused rv = write (2, early, sizeof (early) - 1);
+    }
+}
+
 static void
 unix_signal_handler (int signum, siginfo_t * si, ucontext_t * uc)
 {
@@ -111,6 +151,12 @@ unix_signal_handler (int signum, siginfo_t * si, ucontext_t * uc)
   int color =
     (unix_main.flags & (UNIX_FLAG_INTERACTIVE | UNIX_FLAG_NOSYSLOG)) &&
     (unix_main.flags & UNIX_FLAG_NOCOLOR) == 0;
+
+  if (signum == SIGTERM)
+    {
+      unix_sigterm_handler (si);
+      return;
+    }
 
   /* These come in handy when looking at core files from optimized images */
   vlib_last_signum = signum;
@@ -133,25 +179,6 @@ unix_signal_handler (int signum, siginfo_t * si, ucontext_t * uc)
   switch (signum)
     {
       /* these (caught) signals cause the application to exit */
-    case SIGTERM:
-      /*
-       * Ignore SIGTERM if it's sent before we're ready.
-       */
-      if (unix_main.vlib_main && unix_main.vlib_main->main_loop_exit_set)
-	{
-	  syslog_msg = format (
-	    syslog_msg, "received SIGTERM from PID %d UID %d, exiting...",
-	    si->si_pid, si->si_uid);
-	  log_one_line ();
-	  unix_main.vlib_main->main_loop_exit_now = 1;
-	}
-      else
-	{
-	  syslog_msg = format (syslog_msg, "IGNORE early SIGTERM...");
-	  log_one_line ();
-	}
-      break;
-      /* fall through */
     case SIGQUIT:
     case SIGINT:
     case SIGILL:
@@ -1013,6 +1040,36 @@ vlib_thread_stack_init (uword thread_index)
 #define PATH_MAX 4096
 #endif
 
+static clib_error_t *
+unix_config_before_plugins (vlib_main_t *vm, u8 *startup_config)
+{
+  vlib_global_main_t *vgm = vlib_get_global_main ();
+  unformat_input_t input, unix_input;
+  clib_error_t *error;
+  u8 *s, *v;
+
+  unformat_init_vector (&input, vec_dup (startup_config));
+  unformat_init (&unix_input, 0, 0);
+
+  while (unformat (&input, "%s %v", &s, &v))
+    {
+      if (strcmp ((char *) s, "unix") == 0)
+	{
+	  if (vec_len (unix_input.buffer) > 0)
+	    vec_add1 (unix_input.buffer, ' ');
+	  vec_add (unix_input.buffer, v, vec_len (v));
+	}
+      vec_free (s);
+      vec_free (v);
+    }
+
+  unformat_free (&input);
+  hash_set1 (vgm->init_functions_called, unix_config);
+  error = unix_config (vm, &unix_input);
+  unformat_free (&unix_input);
+  return error;
+}
+
 int
 vlib_unix_main (int argc, char *argv[], u8 *startup_config)
 {
@@ -1082,13 +1139,22 @@ vlib_unix_main (int argc, char *argv[], u8 *startup_config)
       unformat_free (&input);
     }
 
+  if (vgm->init_functions_called == 0)
+    vgm->init_functions_called = hash_create (0, /* value bytes */ 0);
+
+  /* daemonize before plugin constructors run, the child does not inherit
+   * memory they mark with madvise (MADV_DONTFORK) */
+  if ((e = unix_config_before_plugins (vm, startup_config)))
+    {
+      clib_error_report (e);
+      return 1;
+    }
+
   i = vlib_plugin_early_init (vm);
   if (i)
     return i;
 
   unformat_init_vector (&input, vec_dup (startup_config));
-  if (vgm->init_functions_called == 0)
-    vgm->init_functions_called = hash_create (0, /* value bytes */ 0);
   e = vlib_call_all_config_functions (vm, &input, 1 /* early */ );
   if (e != 0)
     {

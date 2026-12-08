@@ -219,7 +219,7 @@ __clib_export u16 ip4_tcp_udp_compute_checksum (vlib_main_t *vm, vlib_buffer_t *
 						ip4_header_t *ip0);
 
 __clib_export void ip4_register_protocol (u32 protocol, u32 node_index);
-void ip4_unregister_protocol (u32 protocolx);
+__clib_export void ip4_unregister_protocol (u32 protocolx);
 
 serialize_function_t serialize_vnet_ip4_main, unserialize_vnet_ip4_main;
 
@@ -233,7 +233,8 @@ __clib_export void ip4_punt_redirect_del (u32 rx_sw_if_index);
 void __clib_export ip4_forward_next_trace (vlib_main_t *vm, vlib_node_runtime_t *node,
 					   vlib_frame_t *frame, vlib_rx_or_tx_t which_adj_index);
 
-__clib_export u8 *format_ip4_forward_next_trace (u8 *s, va_list *args);
+__clib_export u8 *format_ip4_forward_next_trace (u8 *s, va_list *args)
+  __clib_va_args ("vlib_main_t *, vlib_node_t *, ip4_forward_next_trace_t *");
 
 __clib_export u32 ip4_tcp_udp_validate_checksum (vlib_main_t *vm, vlib_buffer_t *p0);
 

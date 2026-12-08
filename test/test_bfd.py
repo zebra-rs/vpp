@@ -21,6 +21,7 @@ from scapy.layers.l2 import Ether, GRE
 from scapy.packet import Raw
 
 from config import config
+from vpp_yaml_testcase import VppYamlTestCase
 from bfd import (
     VppBFDAuthKey,
     BFD,
@@ -1468,7 +1469,8 @@ class BFD4TestCase(VppTestCase):
         self.vpp_session.modify_parameters(
             required_min_rx=2 * self.vpp_session.required_min_rx
         )
-        p = wait_for_bfd_packet(self)
+        # a packet sent before the modification does not have the poll bit
+        p = wait_for_bfd_packet(self, pcap_time_min=time.time())
         poll_sequence_start = time.time()
         poll_sequence_length_min = 0.5
         send_final_after = time.time() + poll_sequence_length_min
@@ -1482,13 +1484,14 @@ class BFD4TestCase(VppTestCase):
         self.vpp_session.modify_parameters(
             required_min_rx=2 * self.vpp_session.required_min_rx
         )
+        queued_time = time.time()
         # 2nd poll sequence should be queued now
         # don't send the reply back yet, wait for some time to emulate
         # longer round-trip time
         packet_count = 0
         while time.time() < send_final_after:
             self.test_session.send_packet()
-            p = wait_for_bfd_packet(self)
+            p = wait_for_bfd_packet(self, pcap_time_min=queued_time)
             self.assert_equal(
                 len(self.vapi.collect_events()), 0, "number of bfd events"
             )
@@ -1504,13 +1507,15 @@ class BFD4TestCase(VppTestCase):
             )
         final = self.test_session.create_packet()
         final[BFD].flags = "F"
+        final_time = time.time()
         self.test_session.send_packet(final)
         # finish 1st with final
         poll_sequence_length = time.time() - poll_sequence_start
         # vpp must wait for some time before starting new poll sequence
         poll_no_2_started = False
-        for dummy in range(2 * packet_count):
-            p = wait_for_bfd_packet(self)
+        for dummy in range(max(2 * packet_count, 5)):
+            # a packet sent before the final still belongs to the 1st sequence
+            p = wait_for_bfd_packet(self, pcap_time_min=final_time)
             self.assert_equal(
                 len(self.vapi.collect_events()), 0, "number of bfd events"
             )
@@ -1528,8 +1533,9 @@ class BFD4TestCase(VppTestCase):
         # finish 2nd with final
         final = self.test_session.create_packet()
         final[BFD].flags = "F"
+        final_time = time.time()
         self.test_session.send_packet(final)
-        p = wait_for_bfd_packet(self)
+        p = wait_for_bfd_packet(self, pcap_time_min=final_time)
         # poll bit must not be set
         self.assertNotIn("P", p.sprintf("%BFD.flags%"), "Poll bit set in BFD packet")
 
@@ -1680,7 +1686,7 @@ class BFD4TestCase(VppTestCase):
         for dummy in range(3):
             loop_until = time.time() + 0.75 * detection_time
             while time.time() < loop_until:
-                p = self.pg0.wait_for_packet(1)
+                p = self.pg0.wait_for_packet(2)
                 self.logger.debug(ppp("Got packet:", p))
                 if p[UDP].dport == BFD.udp_dport_echo:
                     self.assert_equal(p[IP].dst, self.pg0.local_ip4, "BFD ECHO dst IP")
@@ -1764,7 +1770,7 @@ class BFD4TestCase(VppTestCase):
         for dummy in range(3):
             loop_until = time.time() + 0.75 * detection_time
             while time.time() < loop_until:
-                p = self.pg0.wait_for_packet(1)
+                p = self.pg0.wait_for_packet(2)
                 self.logger.debug(ppp("Got packet:", p))
                 if p[UDP].dport == BFD.udp_dport_echo:
                     # dropped
@@ -1879,7 +1885,7 @@ class BFD4TestCase(VppTestCase):
         timeout_at = None
         timeout_ok = False
         for dummy in range(10 * self.vpp_session.detect_mult):
-            p = self.pg0.wait_for_packet(1)
+            p = self.pg0.wait_for_packet(2)
             if p[UDP].dport == BFD.udp_dport_echo:
                 if echo_packet is None:
                     self.logger.debug(ppp("Got first echo packet:", p))
@@ -1943,7 +1949,7 @@ class BFD4TestCase(VppTestCase):
         timeout_at = None
         timeout_ok = False
         for dummy in range(10 * self.vpp_session.detect_mult):
-            p = self.pg0.wait_for_packet(1)
+            p = self.pg0.wait_for_packet(2)
             if p[UDP].dport == BFD.udp_dport_echo:
                 self.logger.debug(ppp("Got echo packet:", p))
                 if timeout_at is None:
@@ -4359,6 +4365,55 @@ class BFDCLITestCase(VppTestCase):
         cli_del = "bfd udp echo-source del"
         self.cli_verify_no_response(cli_del)
         self.cli_verify_response("show bfd echo-source", "UDP echo source is not set.")
+
+
+@unittest.skipIf("bfd" in config.excluded_plugins, "Exclude BFD plugin tests")
+class BFDYamlConfigTestCase(VppYamlTestCase):
+    """the bfd section of a YAML config"""
+
+    @classmethod
+    def yaml_sections(cls):
+        return """
+interfaces:
+  lo0:
+    type: loopback
+    state: up
+    bfd:
+      - { peer: 10.0.0.2, auth: { key: 1, key-id: 5 } }
+      - { peer: 10.0.0.3, admin: down, detect-mult: 5 }
+    ip4: { address: 10.0.0.1/24 }
+    ip6: { address: 2001:db8::1/64 }
+bfd:
+  keys:
+    1: { type: keyed-sha1, secret: 0102030405060708090a0b0c0d0e0f1011121314 }
+  echo-source: lo0
+  multihop:
+    - { local: 10.0.0.1, peer: 192.0.2.9 }
+    - { local: 2001:db8::1, peer: 2001:db8:ffff::9 }
+"""
+
+    def test_yaml_config(self):
+        """keys, echo source, sessions of an interface and multihop sessions"""
+        self.assertIn("Keyed SHA1", self.vapi.cli("show bfd keys"))
+        self.assertIn("lo0", self.vapi.cli("show bfd echo-source"))
+        out = self.vapi.cli("show bfd sessions")
+        self.assertIn("Number of configured BFD sessions: 4", out)
+        # the local address of an interface session is its primary address
+        self.assertIn("10.0.0.1             10.0.0.2", out)
+        self.assertIn("BFD_HOP_TYPE_SINGLE", out)
+        self.assertIn("BFD_HOP_TYPE_MULTI", out)
+        self.assertIn("2001:db8:ffff::9", out)
+        self.assertIn("AdminDown", out)
+
+    def test_schema_module(self):
+        """show config schema module bfd shows the keys of bfd only"""
+        out = self.vapi.cli("show config schema module bfd")
+        self.assertIn("multihop:", out)
+        self.assertNotIn("memory:", out)
+        # the key which bfd adds to the interfaces, and nothing else of them
+        out = self.vapi.cli("show config schema interfaces module bfd")
+        self.assertIn("bfd: list of sections", out)
+        self.assertNotIn("state:", out)
 
 
 if __name__ == "__main__":

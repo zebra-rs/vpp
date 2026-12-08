@@ -110,6 +110,7 @@ typedef struct vcl_locked_session_
   uword *vcl_wrk_index_to_session_index; /**< map vcl wrk to session */
   int libc_epfd;			 /**< epoll fd for libc epoll */
   vls_flags_t flags;			 /**< vls flags */
+  void *lock_owner;			 /**< pthread that holds the lock */
 } vcl_locked_session_t;
 
 typedef struct vls_worker_
@@ -175,7 +176,8 @@ typedef struct vls_mt_pthread_local_
   vls_mt_lock_type_t locks_acq;
 } vls_mt_pthread_local_t;
 
-static __thread vls_mt_pthread_local_t vls_mt_pthread_local;
+static __thread vls_mt_pthread_local_t vls_mt_pthread_local
+  __attribute__ ((tls_model ("initial-exec")));
 #define vlspt (&vls_mt_pthread_local)
 
 typedef enum
@@ -501,22 +503,34 @@ static inline void
 vls_lock (vcl_locked_session_t * vls)
 {
   if (vlsl->vls_mt_needs_locks || vls_is_shared (vls))
-    clib_spinlock_lock (&vls->lock);
+    {
+      clib_spinlock_lock (&vls->lock);
+      vls->lock_owner = vlspt;
+    }
 }
 
 static inline int
 vls_trylock (vcl_locked_session_t *vls)
 {
   if (vlsl->vls_mt_needs_locks || vls_is_shared (vls))
-    return !clib_spinlock_trylock (&vls->lock);
+    {
+      if (!clib_spinlock_trylock (&vls->lock))
+	return 1;
+      vls->lock_owner = vlspt;
+    }
   return 0;
 }
 
 static inline void
 vls_unlock (vcl_locked_session_t * vls)
 {
-  if (vlsl->vls_mt_needs_locks || vls_is_shared (vls))
-    clib_spinlock_unlock (&vls->lock);
+  /* Only if this pthread locked it. A call that started before vls needed locks did not, and
+   * another pthread may hold the lock by now */
+  if (vls->lock_owner == vlspt)
+    {
+      vls->lock_owner = 0;
+      clib_spinlock_unlock (&vls->lock);
+    }
 }
 
 static inline vcl_session_handle_t
@@ -1029,6 +1043,7 @@ vls_share_session (vls_worker_t * vls_wrk, vcl_locked_session_t * vls)
 
   /* Reinit session lock */
   clib_spinlock_init (&vls->lock);
+  vls->lock_owner = 0;
 
   vls_shared_data_pool_rlock ();
 
@@ -1147,6 +1162,10 @@ vcl_session_is_write_nonblk (vcl_session_t *s)
 
   if (!s->is_dgram)
     return rv != 0;
+
+  /* Unbound session. Sendto binds it first, which waits for vpp on the mq */
+  if (s->session_state == VCL_STATE_CLOSED)
+    return 0;
 
   /* Probably not common, but without knowing the actual write size, this is
    * the only way we can guarantee the write won't block */
@@ -1314,22 +1333,23 @@ vls_mt_detect (void)
     vls_mt_add ();
 }
 
-#define vls_mt_guard(_vls, _op)                                               \
-  if (vls_mt_wrk_supported ())                                                \
-    {                                                                         \
-      if (PREDICT_FALSE (_vls &&                                              \
-			 ((vcl_locked_session_t *) _vls)->vcl_wrk_index !=    \
-			   vcl_get_worker_index ()))                          \
-	{                                                                     \
-	  _vls = vls_mt_session_migrate (_vls);                               \
-	  if (PREDICT_FALSE (!_vls))                                          \
-	    return VPPCOM_EBADFD;                                             \
-	}                                                                     \
-    }                                                                         \
-  else                                                                        \
-    {                                                                         \
-      if (PREDICT_FALSE (vlsl->vls_mt_needs_locks))                           \
-	vls_mt_acq_locks (_vls, _op);                                         \
+#define vls_mt_guard(_vls, _op)                                                                    \
+  if (vls_mt_wrk_supported ())                                                                     \
+    {                                                                                              \
+      if (PREDICT_FALSE (_vls && ((vcl_locked_session_t *) _vls)->vcl_wrk_index !=                 \
+				   vcl_get_worker_index ()))                                       \
+	{                                                                                          \
+	  _vls = vls_mt_session_migrate (_vls);                                                    \
+	  if (PREDICT_FALSE (!_vls))                                                               \
+	    return VPPCOM_EBADFD;                                                                  \
+	}                                                                                          \
+    }                                                                                              \
+  else                                                                                             \
+    {                                                                                              \
+      /* Poll calls handle mq events, so they lock even before locks are needed. Another pthread   \
+       * may start using vls while they run */                                                     \
+      if (PREDICT_FALSE (vlsl->vls_mt_needs_locks) || _op == VLS_MT_OP_XPOLL)                      \
+	vls_mt_acq_locks (_vls, _op);                                                              \
     }
 
 #define vls_mt_unguard()                                                      \
@@ -1420,6 +1440,22 @@ vls_recvfrom (vls_handle_t vlsh, void *buffer, uint32_t buflen, int flags,
   return rv;
 }
 
+static inline u8
+vls_attr_waits_on_mq (uint32_t op)
+{
+  /* Transport attributes are fetched from vpp and the reply is handled from the mq */
+  switch (op)
+    {
+    case VPPCOM_ATTR_GET_TCP_USER_MSS:
+    case VPPCOM_ATTR_SET_TCP_USER_MSS:
+    case VPPCOM_ATTR_GET_APP_PROTO_ERR_CODE:
+    case VPPCOM_ATTR_SET_APP_PROTO_ERR_CODE:
+      return 1;
+    default:
+      return 0;
+    }
+}
+
 int
 vls_attr (vls_handle_t vlsh, uint32_t op, void *buffer, uint32_t * buflen)
 {
@@ -1435,7 +1471,16 @@ vls_attr (vls_handle_t vlsh, uint32_t op, void *buffer, uint32_t * buflen)
       if (PREDICT_FALSE (!vls))
 	return VPPCOM_EBADFD;
     }
-  rv = vppcom_session_attr (vls_to_sh_tu (vls), op, buffer, buflen);
+
+  if (PREDICT_FALSE (vls_attr_waits_on_mq (op)))
+    {
+      vls_mt_guard (vls, VLS_MT_OP_XPOLL);
+      rv = vppcom_session_attr (vls_to_sh_tu (vls), op, buffer, buflen);
+      vls_mt_unguard ();
+    }
+  else
+    rv = vppcom_session_attr (vls_to_sh_tu (vls), op, buffer, buflen);
+
   vls_get_and_unlock (vlsh);
   return rv;
 }
@@ -1449,7 +1494,10 @@ vls_bind (vls_handle_t vlsh, vppcom_endpt_t * ep)
   vls_mt_detect ();
   if (!(vls = vls_get_w_dlock (vlsh)))
     return VPPCOM_EBADFD;
+  /* Binding connectionless sessions also listens and waits for vpp on the mq */
+  vls_mt_guard (vls, VLS_MT_OP_XPOLL);
   rv = vppcom_session_bind (vls_to_sh_tu (vls), ep);
+  vls_mt_unguard ();
   vls_get_and_unlock (vlsh);
   return rv;
 }
@@ -1683,12 +1731,15 @@ vls_shutdown (vls_handle_t vlsh, int how)
 vls_handle_t
 vls_epoll_create (void)
 {
+  vcl_locked_session_t *vls = NULL;
   vcl_session_handle_t sh;
   vls_handle_t vlsh;
 
   vls_mt_detect ();
 
+  vls_mt_guard (vls, VLS_MT_OP_SPOOL);
   sh = vppcom_epoll_create ();
+  vls_mt_unguard ();
   if (sh == INVALID_SESSION_ID)
     return VLS_INVALID_HANDLE;
 
@@ -2212,50 +2263,73 @@ vls_mt_mq_wait_lock (vcl_session_handle_t vcl_sh)
   vls_worker_t *wrk;
   uword *vlshp;
 
-  /* If mt wrk supported or single threaded just return */
-  if (vls_mt_wrk_supported () || !vlsl->vls_mt_needs_locks)
+  if (vls_mt_wrk_supported ())
     return;
 
-  wrk = vls_worker_get_current ();
-  /* Expect current thread to have dropped lock before calling vcl */
-  vls_mt_pool_rlock ();
-
-  vlshp = vls_sh_to_vlsh_table_get (wrk, vcl_sh);
-  if (vlshp)
+  /* Mq not locked by this pthread, e.g., the call started before vls needed locks. Hold at least
+   * a spool reader lock while waiting, as vcl touches the session and another pthread may grow
+   * the session pool meanwhile */
+  if (!(vlspt->locks_acq & VLS_MT_LOCK_MQ))
     {
-      vls = vls_get (*vlshp);
-      /* Handle case here other threads might've closed the session */
-      if (vls->flags & VLS_F_APP_CLOSED)
-	{
-	  vcl_session_t *s;
-	  s = vcl_session_get_w_handle (vcl_worker_get_current (), vcl_sh);
-	  s->flags |= VCL_SESSION_F_APP_CLOSING;
-	  vls_mt_pool_runlock ();
-	  return;
-	}
+      if (!(vlspt->locks_acq & (VLS_MT_RLOCK_SPOOL | VLS_MT_WLOCK_SPOOL)))
+	vls_mt_spool_rlock ();
+      return;
     }
 
-  vls_mt_pool_runlock ();
+  /* Other pthreads, if any, might've closed the session */
+  if (vlsl->vls_mt_needs_locks)
+    {
+      wrk = vls_worker_get_current ();
+      /* Expect current thread to have dropped lock before calling vcl */
+      vls_mt_pool_rlock ();
+
+      vlshp = vls_sh_to_vlsh_table_get (wrk, vcl_sh);
+      if (vlshp)
+	{
+	  vls = vls_get (*vlshp);
+	  if (vls->flags & VLS_F_APP_CLOSED)
+	    {
+	      vcl_session_t *s;
+	      s = vcl_session_get_w_handle (vcl_worker_get_current (), vcl_sh);
+	      s->flags |= VCL_SESSION_F_APP_CLOSING;
+	      vls_mt_pool_runlock ();
+	      return;
+	    }
+	}
+
+      vls_mt_pool_runlock ();
+    }
 
   vls_mt_mq_unlock ();
 
-  /* Only lock taken should be spool reader. Needed because VCL is probably
-   * touching a session while waiting for events */
+  /* Keep the spool lock, a reader lock or, for accepts, a writer lock. Needed because VCL is
+   * probably touching a session while waiting for events */
 }
 
 static inline void
 vls_mt_mq_wait_unlock (vcl_session_handle_t vcl_sh)
 {
-  if (vls_mt_wrk_supported () || !vlsl->vls_mt_needs_locks)
+  vls_mt_lock_type_t spool;
+
+  if (vls_mt_wrk_supported ())
     return;
 
-  vls_mt_spool_runlock ();
+  /* The pre-wait hook keeps the mq only if the session was closed, and vcl then skips this */
+  ASSERT (!(vlspt->locks_acq & VLS_MT_LOCK_MQ));
+
+  /* Lock the mq before vcl handles its events, also if the call started without locks, as another
+   * pthread may have started using vls since. Retake the spool lock after it, keeping its type */
+  spool = vlspt->locks_acq & (VLS_MT_RLOCK_SPOOL | VLS_MT_WLOCK_SPOOL);
+  vls_mt_spool_unlock ();
 
   /* No locks should be taken by pthread at this point. So writers to spool,
    * which were blocked until now, should be able to proceed */
 
   vls_mt_mq_lock ();
-  vls_mt_spool_rlock ();
+  if (spool == VLS_MT_WLOCK_SPOOL)
+    vls_mt_spool_wlock ();
+  else
+    vls_mt_spool_rlock ();
 }
 
 int

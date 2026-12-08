@@ -205,21 +205,11 @@ quic_quicly_crypto_context_alloc ()
 }
 
 static void
-quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
+quic_quicly_crypto_context_put (quic_quicly_crypto_ctx_t *crctx)
 {
   quic_quicly_crypto_main_t *qqcm = &quic_quicly_crypto_main;
-  clib_bihash_kv_40_8_t kv;
-  u32 idx;
+  u32 idx = QUIC_CRCTX_CTX_INDEX_DECODE_INDEX (crctx->ctx.ctx_index);
 
-  /* crypto context is shared between threads */
-  u32 cnt = clib_atomic_sub_fetch (&crctx->ctx.n_subscribers, 1);
-  if (cnt)
-    return;
-
-  idx = QUIC_CRCTX_CTX_INDEX_DECODE_INDEX (crctx->ctx.ctx_index);
-  QUIC_DBG (2, "Free crctx: crctx_ndx 0x%08x, index %u", crctx->ctx.ctx_index, idx);
-  quic_quicly_crypto_context_make_key_from_crctx (&kv, crctx);
-  clib_bihash_add_del_40_8 (&qqcm->crypto_ctx_hash, &kv, 0 /* is_add */);
   if (crctx->filtered_cipher_suites)
     {
       clib_mem_free (crctx->filtered_cipher_suites);
@@ -230,7 +220,7 @@ quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
       clib_mem_free (crctx->filtered_key_exchanges);
       crctx->filtered_key_exchanges = NULL;
     }
-  if (crctx->ctx.verify_cfg)
+  if (crctx->ptls_ctx.verify_certificate)
     {
       ptls_openssl_dispose_verify_certificate (&crctx->verify_cert.super);
       crctx->ptls_ctx.verify_certificate = NULL;
@@ -240,13 +230,30 @@ quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
       qqcm->free_cid_encryptor (crctx->quicly_ctx.cid_encryptor);
       crctx->quicly_ctx.cid_encryptor = NULL;
     }
-  if (crctx->quicly_ctx.tls)
+  if (crctx->ptls_ctx.sign_certificate)
     ptls_release_private_key (&crctx->sc);
   ptls_free_certificate_chain (crctx->cert_chain);
   crctx->cert_chain = NULL;
   if (CLIB_DEBUG)
     memset (crctx, 0xfe, sizeof (*crctx));
   pool_put_index (qqcm->crypto_ctx_pool, idx);
+}
+
+static void
+quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
+{
+  quic_quicly_crypto_main_t *qqcm = &quic_quicly_crypto_main;
+  clib_bihash_kv_40_8_t kv;
+
+  /* crypto context is shared between threads */
+  u32 cnt = clib_atomic_sub_fetch (&crctx->ctx.n_subscribers, 1);
+  if (cnt)
+    return;
+
+  QUIC_DBG (2, "Free crctx: crctx_ndx 0x%08x", crctx->ctx.ctx_index);
+  quic_quicly_crypto_context_make_key_from_crctx (&kv, crctx);
+  clib_bihash_add_del_40_8 (&qqcm->crypto_ctx_hash, &kv, 0 /* is_add */);
+  quic_quicly_crypto_context_put (crctx);
 }
 
 static int
@@ -665,6 +672,7 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
   app_certkey_int_ctx_t *cki;
   const tls_alpn_proto_id_t *alpn_proto;
   u32 i;
+  int rv;
 
   QUIC_DBG (2, "Init crctx: crctx_ndx 0x%08x", crctx->ctx.ctx_index);
 
@@ -787,9 +795,16 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
   key_vec = ptls_iovec_init (crctx->cid_key, QUIC_CID_KEY_LEN);
   quicly_ctx->cid_encryptor = qqcm->new_cid_encryptor (key_vec);
 
+  if (!quicly_ctx->cid_encryptor)
+    return -1;
+
   ckpair = app_cert_key_pair_get_if_valid (crctx->ctx.ckpair_index);
   if (!ckpair || !ckpair->key || !ckpair->cert)
     {
+      /* A client can authenticate the peer without presenting a certificate. */
+      if (!quic_ctx_is_listener (ctx) &&
+	  (!ctx->ckpair_index || ctx->ckpair_index == SESSION_INVALID_INDEX))
+	return 0;
       QUIC_DBG (1, "Wrong ckpair id %d\n", crctx->ctx.ckpair_index);
       return -1;
     }
@@ -805,7 +820,12 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
 	}
     }
 
-  ptls_assign_private_key (&crctx->sc, quicly_ctx->tls, cki->key);
+  rv = ptls_assign_private_key (&crctx->sc, quicly_ctx->tls, cki->key);
+  if (rv)
+    {
+      clib_warning ("unable to initialize TLS signer: %d", rv);
+      return rv;
+    }
   ptls_assign_certificate_chain (quicly_ctx->tls, cki->cert);
   crctx->cert_chain = cki->cert;
 
@@ -838,6 +858,8 @@ quic_quicly_crypto_context_get_or_alloc (quic_ctx_t *ctx)
     {
       u32 ctx_index = kv.value;
       crctx = quic_quicly_crypto_context_get (ctx_index);
+      if (quic_ctx_is_listener (ctx) && !crctx->ptls_ctx.sign_certificate)
+	return NULL;
       QUIC_DBG (2, "Found existing crypto context: crctx_ndx 0x%x (%u), thread %u", ctx_index,
 		ctx_index, ctx->c_thread_index);
       ctx->crypto_context_index = ctx_index;
@@ -855,9 +877,13 @@ quic_quicly_crypto_context_get_or_alloc (quic_ctx_t *ctx)
   crctx->ctx.crypto_owner_app_wrk_id = ctx->crypto_owner_app_wrk_id;
   crctx->ctx.tls_profile_index = ctx->tls_profile_index;
   crctx->ctx.parent_app_id = ctx->parent_app_id;
+  if (quic_quicly_crypto_context_init_data (crctx, ctx))
+    {
+      quic_quicly_crypto_context_put (crctx);
+      return NULL;
+    }
+  crctx->ctx.n_subscribers = 1;
   clib_bihash_add_del_40_8 (&qqcm->crypto_ctx_hash, &kv, 1 /* is_add */);
-  quic_quicly_crypto_context_init_data (crctx, ctx);
-  clib_atomic_add_fetch (&crctx->ctx.n_subscribers, 1);
   return crctx;
 }
 
@@ -994,9 +1020,9 @@ quic_quicly_crypto_encrypt_packet (struct st_quicly_crypto_engine_t *engine,
     datagram.base[payload_from + i - QUICLY_SEND_PN_SIZE] ^= hpout[i + 1];
 }
 
-void
-quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
-				   quic_quicly_rx_packet_ctx_t *pctx)
+u8
+quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx, const quicly_decoded_packet_t *packet,
+				   quicly_decoded_packet_t *decrypted, u8 *plaintext)
 {
   vlib_main_t *vm = vlib_get_main ();
   ptls_cipher_context_t *header_protection = NULL;
@@ -1005,97 +1031,93 @@ quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
   struct aead_crypto_context_t *aead_crctx;
   uint64_t pn;
 
-  /* Long Header packets are not decrypted by vpp */
-  if (QUICLY_PACKET_IS_LONG_HEADER (pctx->packet.octets.base[0]))
-    return;
+  /* Only short headers fit the pre-decrypted packet layout below. */
+  if (PREDICT_FALSE (!packet->octets.len || packet->octets.len > QUIC_MAX_PACKET_SIZE ||
+		     packet->encrypted_off >= packet->octets.len) ||
+      QUICLY_PACKET_IS_LONG_HEADER (packet->octets.base[0]))
+    return 0;
 
-  uint64_t next_expected_packet_number =
-    quicly_get_next_expected_packet_number (qctx->conn);
+  uint64_t next_expected_packet_number = quicly_get_next_expected_packet_number (qctx->conn);
   if (next_expected_packet_number == UINT64_MAX)
-    return;
+    return 0;
 
   ptls_aead_ctx = (ptls_aead_context_t *) qctx->ingress_keys.aead_ctx;
   header_protection = (ptls_cipher_context_t *) qctx->ingress_keys.hp_ctx;
 
   if (!ptls_aead_ctx || !header_protection)
-    return;
+    return 0;
 
-  size_t encrypted_len = pctx->packet.octets.len - pctx->packet.encrypted_off;
+  size_t pn_off = packet->encrypted_off;
+  size_t encrypted_len = packet->octets.len - pn_off;
   uint8_t hpmask[5] = { 0 };
   uint32_t pnbits = 0;
-  size_t pnlen, ptlen, i;
 
   /* decipher the header protection, as well as obtaining pnbits, pnlen */
   if (encrypted_len < header_protection->algo->iv_size + QUICLY_MAX_PN_SIZE)
-    return;
+    return 0;
 
   hp_ctx = (struct cipher_context_t *) header_protection;
   vnet_crypto_op_init (0, &hp_ctx->op);
   hp_ctx->op.type = hp_ctx->type;
-  hp_ctx->op.iv = pctx->packet.octets.base + pctx->packet.encrypted_off + QUICLY_MAX_PN_SIZE;
+  hp_ctx->op.iv = packet->octets.base + pn_off + QUICLY_MAX_PN_SIZE;
   hp_ctx->op.ctx = hp_ctx->vnet_ctx;
   hp_ctx->op.src = hpmask;
   hp_ctx->op.dst = hpmask;
   hp_ctx->op.len = sizeof (hpmask);
   vnet_crypto_process_ops (vm, &(hp_ctx->op), 0, 1);
-  assert (hp_ctx->op.status == VNET_CRYPTO_OP_STATUS_COMPLETED);
-  pctx->packet.octets.base[0] ^= hpmask[0] & 0x1f;
-  pnlen = (pctx->packet.octets.base[0] & 0x3) + 1;
-  for (i = 0; i != pnlen; ++i)
-    {
-      pctx->packet.octets.base[pctx->packet.encrypted_off + i] ^=
-	hpmask[i + 1];
-      pnbits = (pnbits << 8) |
-	       pctx->packet.octets.base[pctx->packet.encrypted_off + i];
-    }
+  if (PREDICT_FALSE (hp_ctx->op.status != VNET_CRYPTO_OP_STATUS_COMPLETED))
+    return 0;
 
-  size_t aead_off = pctx->packet.encrypted_off + pnlen;
-
-  pn = quicly_determine_packet_number (pnbits, pnlen * 8,
-				       next_expected_packet_number);
-
-  int key_phase_bit =
-    (pctx->packet.octets.base[0] & QUICLY_KEY_PHASE_BIT) != 0;
-
+  u8 first_byte = packet->octets.base[0] ^ (hpmask[0] & 0x1f);
+  int key_phase_bit = (first_byte & QUICLY_KEY_PHASE_BIT) != 0;
   if (key_phase_bit != (qctx->key_phase_ingress & 1))
-    {
-      pctx->packet.octets.base[0] ^= hpmask[0] & 0x1f;
-      for (i = 0; i != pnlen; ++i)
-	{
-	  pctx->packet.octets.base[pctx->packet.encrypted_off + i] ^=
-	    hpmask[i + 1];
-	}
-      return;
-    }
+    return 0;
 
-  /* AEAD decrypt */
   aead_crctx = (struct aead_crypto_context_t *) ptls_aead_ctx;
+  size_t tag_size = aead_crctx->super.algo->tag_size;
+  size_t pnlen = (first_byte & 0x3) + 1;
+  if (PREDICT_FALSE (encrypted_len < pnlen + tag_size))
+    return 0;
+
+  size_t aead_off = pn_off + pnlen;
+  size_t ptlen = encrypted_len - pnlen - tag_size;
+
+  /* Unmask the header in the output buffer so fallback keeps the wire image. */
+  clib_memcpy_fast (plaintext, packet->octets.base, aead_off);
+  plaintext[0] = first_byte;
+  for (size_t i = 0; i < pnlen; ++i)
+    {
+      plaintext[pn_off + i] ^= hpmask[i + 1];
+      pnbits = (pnbits << 8) | plaintext[pn_off + i];
+    }
+  pn = quicly_determine_packet_number (pnbits, pnlen * 8, next_expected_packet_number);
+
   vnet_crypto_op_init (0, &aead_crctx->op);
   aead_crctx->op.type = aead_crctx->type;
-  aead_crctx->op.aad = pctx->packet.octets.base;
+  aead_crctx->op.aad = plaintext;
   aead_crctx->op.aad_len = aead_off;
   aead_crctx->op.iv = aead_crctx->iv;
   ptls_aead__build_iv (aead_crctx->super.algo, aead_crctx->op.iv, aead_crctx->static_iv, pn);
-  aead_crctx->op.src = pctx->packet.octets.base + aead_off;
-  aead_crctx->op.dst = pctx->packet.octets.base + aead_off;
+  aead_crctx->op.src = packet->octets.base + aead_off;
+  aead_crctx->op.dst = plaintext + aead_off;
   QUIC_DBG (3, "type %u, vnet_ctx %p", aead_crctx->type, aead_crctx->vnet_ctx);
   aead_crctx->op.ctx = aead_crctx->vnet_ctx;
-  aead_crctx->op.len = pctx->packet.octets.len - aead_off - aead_crctx->super.algo->tag_size;
-  aead_crctx->op.auth_len = aead_crctx->super.algo->tag_size;
+  aead_crctx->op.len = ptlen;
+  aead_crctx->op.auth_len = tag_size;
   aead_crctx->op.auth = aead_crctx->op.src + aead_crctx->op.len;
   vnet_crypto_process_ops (vm, &(aead_crctx->op), 0, 1);
-  ptlen = aead_crctx->op.len;
-  if (ptlen == SIZE_MAX)
-    {
-      QUIC_ERR ("aead decryption failure (pn: %llu)", (unsigned long long) pn);
-      return;
-    }
+  if (PREDICT_FALSE (aead_crctx->op.status != VNET_CRYPTO_OP_STATUS_COMPLETED))
+    return 0;
 
-  pctx->packet.encrypted_off = aead_off;
-  pctx->packet.octets.len = ptlen + aead_off;
-
-  pctx->packet.decrypted.pn = pn;
-  pctx->packet.decrypted.key_phase = qctx->key_phase_ingress;
+  *decrypted = *packet;
+  decrypted->octets = ptls_iovec_init (plaintext, aead_off + ptlen);
+  /* In a short header the destination CID follows the first byte. */
+  if (decrypted->cid.dest.encrypted.base)
+    decrypted->cid.dest.encrypted.base = plaintext + 1;
+  decrypted->encrypted_off = aead_off;
+  decrypted->decrypted.pn = pn;
+  decrypted->decrypted.key_phase = qctx->key_phase_ingress;
+  return 1;
 }
 
 static void
