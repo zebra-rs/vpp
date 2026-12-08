@@ -1,0 +1,1349 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2026 Kunihiro Ishiguro
+ */
+
+/*
+ * The L3 calls of the contract, executed by the main thread.
+ *
+ * What the contract names and what VPP has differ, and this file owns the
+ * difference:
+ *
+ *  - An interface is named by its name or its ifindex in Linux. linux-cp
+ *    knows which interface of VPP that is, and it is asked each time: a pair
+ *    may go and come back between two calls.
+ *
+ *  - A route names a nexthop or a group of nexthops by an id. VPP has no such
+ *    object, a route of its FIB carries its paths. So the nexthops and the
+ *    groups are kept here, and the paths are written into each route when it
+ *    is added. A client gives an id one meaning for as long as it lives; one
+ *    which sets an id again has to add the routes which use it again.
+ *
+ *  - A client never deletes a nexthop or a group. A nexthop stays until the
+ *    session of the client ends. A group goes with the last route which uses
+ *    it, because a client which has several paths to a prefix sets a new
+ *    group each time it adds the route.
+ *
+ *  - The routes are in the FIB of VPP, under a source of their own. The
+ *    plugin keeps the id a route was added with by the index of its FIB
+ *    entry, and nothing else.
+ *
+ *  - A table has the id of the table of Linux and is created when it is
+ *    first named.
+ *
+ * As linux-nl does, routes are added and deleted while the workers run, and
+ * everything else stops them.
+ */
+
+#include <cradle/cradle.h>
+#include <cradle/l3.h>
+
+#include <vlib/unix/plugin.h>
+#include <vnet/fib/fib_entry.h>
+#include <vnet/fib/fib_source.h>
+#include <vnet/ip/ip.h>
+#include <vnet/ip/ip6_link.h>
+#include <vnet/ip-neighbor/ip_neighbor.h>
+#include <vnet/mfib/ip6_mfib.h>
+#include <vnet/mfib/mfib_table.h>
+
+/* The source of the routes. It ranks above the sources of linux-nl, so that
+   where both write a prefix the one which the control plane sent here wins,
+   and below the addresses of the interfaces. */
+#define CRADLE_FIB_SOURCE_PRIORITY (FIB_SOURCE_PRIORITY_HI - 1)
+
+/* how much of a dump is filled in at once */
+#define CRADLE_DUMP_PART_ENTRIES 256
+#define CRADLE_DUMP_PART_SLOTS	 (4 * CRADLE_ROUTE_PAGE_SIZE)
+
+/* how often the time is read while a batch or a flush is at work */
+#define CRADLE_TIME_CHECK_MASK 15
+
+cradle_l3_main_t cradle_l3_main;
+
+typedef struct
+{
+  cradle_status_t status;
+  char msg[sizeof (((cradle_req_t *) 0)->error)];
+} l3_err_t;
+
+/* The message of an error from a vector of characters, which is freed. */
+static void
+l3_err_set_msg (l3_err_t *e, u8 *s)
+{
+  u32 n = clib_min (vec_len (s), sizeof (e->msg) - 1);
+
+  if (n)
+    clib_memcpy_fast (e->msg, s, n);
+  e->msg[n] = 0;
+  vec_free (s);
+}
+
+static int
+l3_fail (l3_err_t *e, cradle_status_t status, const char *fmt, ...)
+{
+  va_list va;
+  u8 *s;
+
+  va_start (va, fmt);
+  s = va_format (0, fmt, &va);
+  va_end (va);
+
+  e->status = status;
+  l3_err_set_msg (e, s);
+  return -1;
+}
+
+/* Says which route an error is about. */
+static int
+l3_fail_route (l3_err_t *e, const fib_prefix_t *pfx)
+{
+  l3_err_set_msg (e, format (0, "%U: %s", format_fib_prefix, pfx, e->msg));
+  return -1;
+}
+
+static void
+l3_mk_addr (const cradle_ip_t *ip, ip46_address_t *a)
+{
+  ip46_address_reset (a);
+  if (ip->is_ip6)
+    clib_memcpy (&a->ip6, ip->addr, sizeof (a->ip6));
+  else
+    clib_memcpy (&a->ip4, ip->addr, sizeof (a->ip4));
+}
+
+static void
+l3_mk_ip (const ip46_address_t *a, int is_ip6, u8 len, cradle_ip_t *ip)
+{
+  clib_memset (ip, 0, sizeof (*ip));
+  ip->is_ip6 = is_ip6;
+  ip->len = len;
+  if (is_ip6)
+    clib_memcpy (ip->addr, &a->ip6, sizeof (a->ip6));
+  else
+    clib_memcpy (ip->addr, &a->ip4, sizeof (a->ip4));
+}
+
+/* the gRPC side has cleared the bits beyond the length */
+static void
+l3_mk_prefix (const cradle_ip_t *ip, fib_prefix_t *pfx)
+{
+  clib_memset (pfx, 0, sizeof (*pfx));
+  pfx->fp_proto = ip->is_ip6 ? FIB_PROTOCOL_IP6 : FIB_PROTOCOL_IP4;
+  pfx->fp_len = ip->len;
+  l3_mk_addr (ip, &pfx->fp_addr);
+}
+
+/* Prefixes which VPP forwards by itself: multicast, and the link-local
+   addresses of IPv6, which have a table for each interface. linux-nl leaves
+   them out as well. */
+static int
+l3_prefix_is_left_to_vpp (const fib_prefix_t *pfx)
+{
+  if (pfx->fp_proto == FIB_PROTOCOL_IP4)
+    return pfx->fp_len >= 4 && ip4_address_is_multicast (&pfx->fp_addr.ip4);
+
+  return (pfx->fp_len >= 8 && ip6_address_is_multicast (&pfx->fp_addr.ip6)) ||
+	 (pfx->fp_len >= 10 && ip6_address_is_link_local_unicast (&pfx->fp_addr.ip6));
+}
+
+/*
+ * Interfaces
+ */
+
+typedef struct
+{
+  const char *name;
+  index_t lipi;
+} l3_name_walk_t;
+
+static walk_rc_t
+l3_name_walk_cb (index_t lipi, void *arg)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  l3_name_walk_t *ctx = arg;
+  lcp_itf_pair_t *lip = lm->lcp_pair_get (lipi);
+  uword len = vec_len (lip->lip_host_name);
+
+  /* with or without the 0 of a c-string */
+  if (len && lip->lip_host_name[len - 1] == 0)
+    len--;
+
+  if (len != strlen (ctx->name) || memcmp (lip->lip_host_name, ctx->name, len))
+    return WALK_CONTINUE;
+
+  ctx->lipi = lipi;
+  return WALK_STOP;
+}
+
+/* The pair of the interface which Linux names by its ifindex or, if that is
+   0, by its name. */
+static lcp_itf_pair_t *
+l3_pair_find (u32 oif_index, const char *oif, l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  lcp_itf_pair_t *lip;
+
+  if (lm->lcp_pair_get == 0)
+    {
+      l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION, "the linux-cp plugin is not loaded");
+      return 0;
+    }
+
+  if (oif_index)
+    {
+      lip = lm->lcp_pair_get (lm->lcp_pair_find_by_vif (oif_index));
+      if (lip == 0)
+	l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+		 "no interface of VPP is paired with ifindex %u of Linux", oif_index);
+      return lip;
+    }
+
+  if (oif && oif[0])
+    {
+      l3_name_walk_t ctx = { .name = oif, .lipi = INDEX_INVALID };
+
+      lm->lcp_pair_walk (l3_name_walk_cb, &ctx);
+      lip = lm->lcp_pair_get (ctx.lipi);
+      if (lip == 0)
+	l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+		 "no interface of VPP is paired with %s of Linux", oif);
+      return lip;
+    }
+
+  l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "no interface is named");
+  return 0;
+}
+
+/*
+ * Tables
+ */
+
+static cradle_table_t *
+l3_table_find (u32 table_id)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  uword *p = hash_get (lm->table_by_id, table_id);
+
+  return p ? pool_elt_at_index (lm->tables, p[0]) : 0;
+}
+
+/* The table, which is created if VPP does not have it. The default table
+   always exists and is not locked. */
+static cradle_table_t *
+l3_table_get (vlib_main_t *vm, u32 table_id)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_table_t *t = l3_table_find (table_id);
+  fib_protocol_t fproto;
+
+  if (t || table_id == ~0)
+    return t;
+
+  pool_get_zero (lm->tables, t);
+  t->table_id = table_id;
+
+  vlib_worker_thread_barrier_sync (vm);
+  FOR_EACH_FIB_IP_PROTOCOL (fproto)
+  {
+    if (table_id == 0)
+      {
+	t->fib_index[fproto] = fib_table_find (fproto, 0);
+	t->mfib_index[fproto] = mfib_table_find (fproto, 0);
+      }
+    else
+      {
+	t->fib_index[fproto] = fib_table_find_or_create_and_lock (fproto, table_id, lm->fib_src);
+	t->mfib_index[fproto] =
+	  mfib_table_find_or_create_and_lock (fproto, table_id, MFIB_SOURCE_PLUGIN_LOW);
+      }
+  }
+  vlib_worker_thread_barrier_release (vm);
+
+  hash_set (lm->table_by_id, table_id, t - lm->tables);
+  return t;
+}
+
+/* with the workers stopped */
+static void
+l3_table_unlock (cradle_table_t *t)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  fib_protocol_t fproto;
+
+  if (t->table_id == 0)
+    return;
+
+  FOR_EACH_FIB_IP_PROTOCOL (fproto)
+  {
+    fib_table_unlock (t->fib_index[fproto], fproto, lm->fib_src);
+    mfib_table_unlock (t->mfib_index[fproto], fproto, MFIB_SOURCE_PLUGIN_LOW);
+  }
+}
+
+/*
+ * Ports
+ *
+ * A port of the contract is an interface which the engine forwards on. VPP
+ * forwards on all of its interfaces, so the one thing a routed port says is
+ * its table. linux-nl has copied the addresses of the interface from Linux,
+ * and VPP does not move an interface which has addresses to another table:
+ * they are taken off, the interface is moved, and they are put back.
+ */
+
+typedef struct
+{
+  ip46_address_t addr;
+  u8 len;
+} l3_if_addr_t;
+
+/* linux-nl lets the groups of the link in on an interface which has an
+   address, in the multicast table of the interface. It does so when Linux
+   reports an address, which does not happen here, so they are moved with the
+   interface. */
+static void
+l3_port_mroutes (fib_protocol_t fproto, u32 sw_if_index, int is_add)
+{
+  static const mfib_prefix_t specials[FIB_PROTOCOL_IP_MAX] = {
+    [FIB_PROTOCOL_IP4] = {
+      /* 224.0.0.0/24, in network order */
+      .fp_grp_addr.ip4.data_u32 = 0x000000e0,
+      .fp_len = 24,
+      .fp_proto = FIB_PROTOCOL_IP4,
+    },
+    [FIB_PROTOCOL_IP6] = {
+      /* ff00::/8 */
+      .fp_grp_addr.ip6.as_u64[0] = 0x00000000000000ff,
+      .fp_len = 8,
+      .fp_proto = FIB_PROTOCOL_IP6,
+    },
+  };
+  const fib_route_path_t path = {
+    .frp_proto = fib_proto_to_dpo (fproto),
+    .frp_sw_if_index = sw_if_index,
+    .frp_fib_index = ~0,
+    .frp_weight = 1,
+    .frp_mitf_flags = MFIB_ITF_FLAG_ACCEPT,
+  };
+  u32 mfib_index = mfib_table_get_index_for_sw_if_index (fproto, sw_if_index);
+
+  if (!cradle_l3_main.has_linux_nl || mfib_index == ~0)
+    return;
+
+  if (is_add)
+    mfib_table_entry_path_update (mfib_index, &specials[fproto], MFIB_SOURCE_SPECIAL,
+				  MFIB_ENTRY_FLAG_NONE, &path);
+  else
+    mfib_table_entry_path_remove (mfib_index, &specials[fproto], MFIB_SOURCE_SPECIAL, &path);
+}
+
+static clib_error_t *
+l3_port_addr_add_del (vlib_main_t *vm, fib_protocol_t fproto, u32 sw_if_index, l3_if_addr_t *a,
+		      int is_del)
+{
+  if (fproto == FIB_PROTOCOL_IP4)
+    return ip4_add_del_interface_address (vm, sw_if_index, &a->addr.ip4, a->len, is_del);
+
+  return ip6_add_del_interface_address (vm, sw_if_index, &a->addr.ip6, a->len, is_del);
+}
+
+/* Moves the interface to the table for one family, with the workers
+   stopped. */
+static int
+l3_port_bind_proto (vlib_main_t *vm, fib_protocol_t fproto, u32 sw_if_index, u32 table_id,
+		    l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  ip_lookup_main_t *ilm =
+    fproto == FIB_PROTOCOL_IP4 ? &ip4_main.lookup_main : &ip6_main.lookup_main;
+  ip_interface_address_t *ia = 0;
+  l3_if_addr_t *addrs = 0, *a;
+  clib_error_t *err;
+  u8 was_active;
+  int rv, failed = 0, ip6_is_on;
+
+  foreach_ip_interface_address (ilm, ia, sw_if_index, 0 /* not of another interface */, ({
+				  vec_add2 (addrs, a, 1);
+				  ip46_address_reset (&a->addr);
+				  if (fproto == FIB_PROTOCOL_IP4)
+				    a->addr.ip4 =
+				      *(ip4_address_t *) ip_interface_address_get_address (ilm, ia);
+				  else
+				    a->addr.ip6 =
+				      *(ip6_address_t *) ip_interface_address_get_address (ilm, ia);
+				  a->len = ia->address_length;
+				}));
+
+  /* What is done to the addresses here must not reach Linux, which has them
+     as they are to be: linux-cp is told that it is Linux which is being
+     followed. */
+  was_active = lm->lcp_get_netlink_processing_active ();
+  lm->lcp_set_netlink_processing_active (1);
+
+  if (vec_len (addrs))
+    l3_port_mroutes (fproto, sw_if_index, 0);
+
+  vec_foreach (a, addrs)
+    if ((err = l3_port_addr_add_del (vm, fproto, sw_if_index, a, 1 /* is_del */)))
+      {
+	log_err ("%U: cannot take off %U/%u: %U", format_vnet_sw_if_index_name, vnet_get_main (),
+		 sw_if_index, format_ip46_address, &a->addr, IP46_TYPE_ANY, a->len,
+		 format_clib_error, err);
+	clib_error_free (err);
+      }
+
+  /* IPv6 is still enabled on an interface which has a link-local address,
+     which linux-nl gives every interface of Linux that is up. VPP lets the
+     groups of the link in on such an interface in the multicast table it is
+     in when IPv6 is enabled, and does not move them. Left behind, they keep
+     neighbour discovery from working in the new table, and the old table
+     from being deleted. */
+  ip6_is_on = fproto == FIB_PROTOCOL_IP6 && ip6_link_is_enabled (sw_if_index);
+  if (ip6_is_on)
+    ip6_mfib_interface_enable_disable (sw_if_index, 0);
+
+  rv = ip_table_bind (fproto, sw_if_index, table_id);
+
+  if (ip6_is_on)
+    ip6_mfib_interface_enable_disable (sw_if_index, 1);
+
+  vec_foreach (a, addrs)
+    if ((err = l3_port_addr_add_del (vm, fproto, sw_if_index, a, 0 /* is_del */)))
+      {
+	log_err ("%U: cannot put back %U/%u: %U", format_vnet_sw_if_index_name, vnet_get_main (),
+		 sw_if_index, format_ip46_address, &a->addr, IP46_TYPE_ANY, a->len,
+		 format_clib_error, err);
+	clib_error_free (err);
+	failed++;
+      }
+
+  if (vec_len (addrs))
+    l3_port_mroutes (fproto, sw_if_index, 1);
+
+  lm->lcp_set_netlink_processing_active (was_active);
+  vec_free (addrs);
+
+  if (rv)
+    return l3_fail (e, CRADLE_STATUS_INTERNAL, "%U cannot be moved to %U table %u: error %d",
+		    format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index,
+		    format_fib_protocol, fproto, table_id, rv);
+  if (failed)
+    return l3_fail (e, CRADLE_STATUS_INTERNAL,
+		    "%U is in %U table %u, but %d of its addresses could not be put back",
+		    format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index,
+		    format_fib_protocol, fproto, table_id, failed);
+
+  lm->n_port_binds++;
+  return 0;
+}
+
+/* Moves the interface to the table, for both families, unless it is there. */
+static int
+l3_port_bind (vlib_main_t *vm, u32 sw_if_index, u32 table_id, l3_err_t *e)
+{
+  fib_protocol_t fproto;
+  int rv = 0;
+
+  if (l3_table_get (vm, table_id) == 0)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%u is not the id of a table", table_id);
+
+  vlib_worker_thread_barrier_sync (vm);
+  FOR_EACH_FIB_IP_PROTOCOL (fproto)
+  {
+    if (fib_table_get_table_id_for_sw_if_index (fproto, sw_if_index) == table_id)
+      continue;
+    if (l3_port_bind_proto (vm, fproto, sw_if_index, table_id, e) < 0)
+      rv = -1;
+  }
+  vlib_worker_thread_barrier_release (vm);
+
+  return rv;
+}
+
+static cradle_port_t *
+l3_port_find (const char *name)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  uword *p = hash_get_mem (lm->port_by_name, name);
+
+  return p ? pool_elt_at_index (lm->ports, p[0]) : 0;
+}
+
+/* Gives the interface of a port back to the default table, if it is still
+   the interface which the port was set on and still where it was put. */
+static int
+l3_port_unbind (vlib_main_t *vm, cradle_port_t *port, l3_err_t *e)
+{
+  l3_err_t ignored;
+  lcp_itf_pair_t *lip;
+
+  if (port->table_id == 0)
+    return 0;
+
+  lip = l3_pair_find (0, (char *) port->name, &ignored);
+  if (lip == 0 || lip->lip_phy_sw_if_index != port->sw_if_index)
+    return 0;
+
+  if (fib_table_get_table_id_for_sw_if_index (FIB_PROTOCOL_IP4, port->sw_if_index) !=
+	port->table_id &&
+      fib_table_get_table_id_for_sw_if_index (FIB_PROTOCOL_IP6, port->sw_if_index) !=
+	port->table_id)
+    return 0;
+
+  return l3_port_bind (vm, port->sw_if_index, 0, e);
+}
+
+static void
+l3_port_free (cradle_port_t *port)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  hash_unset_mem (lm->port_by_name, port->name);
+  vec_free (port->name);
+  pool_put (lm->ports, port);
+}
+
+void
+cradle_l3_set_port (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  const char *name = r->set_port.name;
+  cradle_port_t *port;
+  lcp_itf_pair_t *lip;
+  l3_err_t e;
+
+  if (!r->set_port.l3)
+    {
+      cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "bridged ports are not implemented by VPP");
+      return;
+    }
+
+  if ((lip = l3_pair_find (0, name, &e)) == 0 ||
+      l3_port_bind (vm, lip->lip_phy_sw_if_index, r->set_port.vrf_id, &e) < 0)
+    {
+      cradle_req_fail (r, e.status, e.msg);
+      return;
+    }
+
+  if ((port = l3_port_find (name)) == 0)
+    {
+      pool_get_zero (lm->ports, port);
+      port->name = format (0, "%s%c", name, 0);
+      hash_set_mem (lm->port_by_name, port->name, port - lm->ports);
+    }
+
+  port->sw_if_index = lip->lip_phy_sw_if_index;
+  port->table_id = r->set_port.vrf_id;
+}
+
+/* A port which was not set is not an error: a client deletes what it does
+   not want, whether the engine has it or not. */
+void
+cradle_l3_del_port (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_port_t *port = l3_port_find (r->del_port.name);
+  l3_err_t e;
+
+  if (port == 0)
+    return;
+
+  if (l3_port_unbind (vm, port, &e) < 0)
+    cradle_req_fail (r, e.status, e.msg);
+
+  l3_port_free (port);
+}
+
+/*
+ * Nexthops and groups
+ */
+
+static cradle_nexthop_t *
+l3_nexthop_find (u32 id)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  uword *p = hash_get (lm->nexthop_by_id, id);
+
+  return p ? pool_elt_at_index (lm->nexthops, p[0]) : 0;
+}
+
+static cradle_group_t *
+l3_group_find (u32 id)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  uword *p = hash_get (lm->group_by_id, id);
+
+  return p ? pool_elt_at_index (lm->groups, p[0]) : 0;
+}
+
+static void
+l3_group_free (cradle_group_t *g)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  hash_unset (lm->group_by_id, g->id);
+  vec_free (g->members);
+  pool_put (lm->groups, g);
+}
+
+void
+cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_nexthop_t *nh = l3_nexthop_find (r->set_nexthop.id);
+
+  if (nh == 0)
+    {
+      pool_get_zero (lm->nexthops, nh);
+      nh->id = r->set_nexthop.id;
+      hash_set (lm->nexthop_by_id, nh->id, nh - lm->nexthops);
+    }
+
+  ip46_address_reset (&nh->gateway);
+  nh->has_gateway = r->set_nexthop.has_gateway;
+  nh->is_ip6 = r->set_nexthop.is_ip6;
+  if (nh->has_gateway)
+    l3_mk_addr (&r->set_nexthop.gateway, &nh->gateway);
+
+  nh->oif_index = r->set_nexthop.oif_index;
+  vec_free (nh->oif);
+  if (nh->oif_index == 0 && r->set_nexthop.oif[0])
+    nh->oif = format (0, "%s%c", r->set_nexthop.oif, 0);
+
+  nh->backup_id = r->set_nexthop.backup_id;
+  nh->encap = r->set_nexthop.encap;
+}
+
+void
+cradle_l3_set_nexthop_group (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_group_t *g = l3_group_find (r->set_nexthop_group.id);
+
+  if (g == 0)
+    {
+      pool_get_zero (lm->groups, g);
+      g->id = r->set_nexthop_group.id;
+      hash_set (lm->group_by_id, g->id, g - lm->groups);
+    }
+
+  vec_reset_length (g->members);
+  vec_add (g->members, r->set_nexthop_group.members, r->set_nexthop_group.n_members);
+}
+
+static u8 *
+format_cradle_nh_encap (u8 *s, va_list *args)
+{
+  u32 encap = va_arg (*args, u32);
+
+  if (encap & CRADLE_NH_ENCAP_MPLS)
+    return format (s, "MPLS labels");
+  if (encap & CRADLE_NH_ENCAP_SRV6)
+    return format (s, "SRv6 segments");
+  if (encap & CRADLE_NH_ENCAP_GTP)
+    return format (s, "a GTP-U tunnel");
+  if (encap & CRADLE_NH_ENCAP_VXLAN)
+    return format (s, "a VXLAN tunnel");
+  return format (s, "nothing");
+}
+
+u8 *
+format_cradle_nexthop (u8 *s, va_list *args)
+{
+  cradle_nexthop_t *nh = va_arg (*args, cradle_nexthop_t *);
+
+  s = format (s, "%u:", nh->id);
+  if (nh->has_gateway)
+    s = format (s, " via %U", format_ip46_address, &nh->gateway, IP46_TYPE_ANY);
+  if (nh->oif_index)
+    s = format (s, " ifindex %u", nh->oif_index);
+  else if (nh->oif)
+    s = format (s, " dev %s", nh->oif);
+  if (nh->encap)
+    s = format (s, " needs %U", format_cradle_nh_encap, (u32) nh->encap);
+  if (nh->backup_id)
+    s = format (s, " backup %u", nh->backup_id);
+  return format (s, ", %u routes", nh->n_routes);
+}
+
+/*
+ * Routes
+ */
+
+static cradle_route_state_t *
+l3_route_state (fib_node_index_t fei, int create)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  u32 page = fei >> CRADLE_ROUTE_PAGE_LOG2;
+
+  if (page >= vec_len (lm->route_pages) || lm->route_pages[page] == 0)
+    {
+      uword size = CRADLE_ROUTE_PAGE_SIZE * sizeof (cradle_route_state_t);
+
+      if (!create)
+	return 0;
+
+      vec_validate (lm->route_pages, page);
+      lm->route_pages[page] = clib_mem_alloc_aligned (size, CLIB_CACHE_LINE_BYTES);
+      clib_memset (lm->route_pages[page], 0, size);
+    }
+
+  return lm->route_pages[page] + (fei & (CRADLE_ROUTE_PAGE_SIZE - 1));
+}
+
+/* A route no longer uses what it was added with. */
+static void
+l3_route_unref (const cradle_route_state_t *st)
+{
+  if (st->is_group)
+    {
+      cradle_group_t *g = l3_group_find (st->nexthop_id);
+
+      if (g && --g->n_routes == 0)
+	l3_group_free (g);
+    }
+  else
+    {
+      cradle_nexthop_t *nh = l3_nexthop_find (st->nexthop_id);
+
+      if (nh)
+	nh->n_routes--;
+    }
+}
+
+/* Adds the path of a nexthop to the paths of the route which is being
+   added. */
+static int
+l3_route_add_path (cradle_nexthop_t *nh, cradle_table_t *t, fib_protocol_t route_proto, l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  fib_protocol_t nh_proto =
+    nh->has_gateway ? (nh->is_ip6 ? FIB_PROTOCOL_IP6 : FIB_PROTOCOL_IP4) : route_proto;
+  fib_route_path_t path = {
+    .frp_proto = fib_proto_to_dpo (nh_proto),
+    .frp_addr = nh->gateway,
+    .frp_sw_if_index = ~0,
+    .frp_fib_index = ~0,
+    .frp_weight = 1,
+  };
+  fib_route_path_t *p;
+
+  if (nh->encap)
+    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
+		    "nexthop %u needs %U, which VPP does not do yet", nh->id,
+		    format_cradle_nh_encap, (u32) nh->encap);
+
+  if (nh->oif_index || nh->oif)
+    {
+      lcp_itf_pair_t *lip = l3_pair_find (nh->oif_index, (char *) nh->oif, e);
+
+      if (lip == 0)
+	return -1;
+      path.frp_sw_if_index = lip->lip_phy_sw_if_index;
+    }
+  else if (nh->has_gateway)
+    /* no interface: the FIB finds the way to the gateway, in the table of
+       the route */
+    path.frp_fib_index = t->fib_index[nh_proto];
+  else
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "nexthop %u has no gateway and no interface",
+		    nh->id);
+
+  /* a path which is there twice is one path with twice the weight */
+  vec_foreach (p, lm->paths)
+    if (p->frp_proto == path.frp_proto && p->frp_sw_if_index == path.frp_sw_if_index &&
+	ip46_address_is_equal (&p->frp_addr, &path.frp_addr))
+      {
+	if (p->frp_weight < 255)
+	  p->frp_weight++;
+	return 0;
+      }
+
+  vec_add1 (lm->paths, path);
+  return 0;
+}
+
+static int
+l3_route_add (vlib_main_t *vm, const cradle_route_t *rt, l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  int is_group = (rt->flags & CRADLE_FIB_F_ECMP) != 0;
+  fib_entry_flag_t eflags = FIB_ENTRY_FLAG_NONE;
+  cradle_route_state_t *st, old;
+  cradle_nexthop_t *nh = 0;
+  cradle_group_t *g = 0;
+  fib_route_path_t *p;
+  fib_node_index_t fei;
+  cradle_table_t *t;
+  fib_prefix_t pfx;
+  u32 *id;
+
+  l3_mk_prefix (&rt->prefix, &pfx);
+
+  if (l3_prefix_is_left_to_vpp (&pfx))
+    {
+      lm->n_route_skips++;
+      return 0;
+    }
+
+  if (is_group && (g = l3_group_find (rt->nexthop_id)) == 0)
+    return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "%U: nexthop group %u is not set",
+		    format_fib_prefix, &pfx, rt->nexthop_id);
+  if (!is_group && (nh = l3_nexthop_find (rt->nexthop_id)) == 0)
+    return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "%U: nexthop %u is not set", format_fib_prefix,
+		    &pfx, rt->nexthop_id);
+
+  if ((t = l3_table_get (vm, rt->table_id)) == 0)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U: %u is not the id of a table",
+		    format_fib_prefix, &pfx, rt->table_id);
+
+  vec_reset_length (lm->paths);
+
+  if (is_group)
+    {
+      cradle_nexthop_t *member;
+
+      vec_foreach (id, g->members)
+	{
+	  if ((member = l3_nexthop_find (*id)) == 0)
+	    return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "%U: nexthop %u of group %u is not set",
+			    format_fib_prefix, &pfx, *id, g->id);
+	  if (l3_route_add_path (member, t, pfx.fp_proto, e) < 0)
+	    return l3_fail_route (e, &pfx);
+	}
+
+      if (vec_len (lm->paths) == 0)
+	return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U: nexthop group %u has no member",
+			format_fib_prefix, &pfx, g->id);
+    }
+  else if (l3_route_add_path (nh, t, pfx.fp_proto, e) < 0)
+    return l3_fail_route (e, &pfx);
+
+  /* a path to an interface and no gateway: the prefix is on the link */
+  vec_foreach (p, lm->paths)
+    if (p->frp_sw_if_index != ~0 && ip46_address_is_zero (&p->frp_addr))
+      {
+	eflags |= FIB_ENTRY_FLAG_ATTACHED;
+	break;
+      }
+
+  fei = fib_table_entry_update (t->fib_index[pfx.fp_proto], &pfx, lm->fib_src, eflags, lm->paths);
+  if (fei == FIB_NODE_INDEX_INVALID)
+    return l3_fail (e, CRADLE_STATUS_INTERNAL, "%U: the FIB did not take the route",
+		    format_fib_prefix, &pfx);
+
+  st = l3_route_state (fei, 1);
+  old = *st;
+
+  st->is_valid = 1;
+  st->is_group = is_group;
+  st->nexthop_id = rt->nexthop_id;
+
+  /* the new one first: it may be the group which the route had, with no
+     other route on it */
+  if (is_group)
+    g->n_routes++;
+  else
+    nh->n_routes++;
+
+  if (old.is_valid)
+    l3_route_unref (&old);
+  else
+    lm->n_routes[pfx.fp_proto]++;
+
+  lm->n_route_adds++;
+  return 0;
+}
+
+void
+cradle_l3_add_route (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  l3_err_t e;
+
+  if (l3_route_add (vm, &r->add_route, &e) < 0)
+    {
+      lm->n_route_errors++;
+      cradle_req_fail (r, e.status, e.msg);
+    }
+}
+
+/* Every route of a batch is tried. The status is that of the first one which
+   failed, and says how many did. */
+int
+cradle_l3_add_route_batch (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  l3_err_t e;
+
+  while (r->add_route_batch.n_done < r->add_route_batch.n_routes)
+    {
+      const cradle_route_t *rt = r->add_route_batch.routes + r->add_route_batch.n_done++;
+
+      if (l3_route_add (vm, rt, &e) < 0)
+	{
+	  lm->n_route_errors++;
+	  if (r->add_route_batch.n_failed++ == 0)
+	    cradle_req_fail (r, e.status, e.msg);
+	}
+
+      if ((r->add_route_batch.n_done & CRADLE_TIME_CHECK_MASK) == 0 &&
+	  vlib_time_now (vm) > deadline)
+	break;
+    }
+
+  if (r->add_route_batch.n_done < r->add_route_batch.n_routes)
+    return 0;
+
+  if (r->add_route_batch.n_failed)
+    {
+      /* the message of the first failure, which the count goes in front of */
+      u8 *s = format (0, "%u of %u routes failed, the first: %s%c", r->add_route_batch.n_failed,
+		      r->add_route_batch.n_routes, r->error, 0);
+
+      cradle_req_fail (r, r->status, (char *) s);
+      vec_free (s);
+    }
+
+  return 1;
+}
+
+/* A route which is not there is not an error, as with a port. */
+void
+cradle_l3_del_route (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_table_t *t = l3_table_find (r->del_route.table_id);
+  fib_node_index_t fei = FIB_NODE_INDEX_INVALID;
+  cradle_route_state_t *st = 0, old;
+  fib_prefix_t pfx;
+
+  l3_mk_prefix (&r->del_route.prefix, &pfx);
+
+  if (t)
+    fei = fib_table_lookup_exact_match (t->fib_index[pfx.fp_proto], &pfx);
+  if (fei != FIB_NODE_INDEX_INVALID)
+    st = l3_route_state (fei, 0);
+
+  if (st == 0 || !st->is_valid)
+    {
+      lm->n_route_dels_absent++;
+      return;
+    }
+
+  old = *st;
+  st->is_valid = 0;
+
+  fib_table_entry_delete_index (fei, lm->fib_src);
+
+  l3_route_unref (&old);
+  lm->n_routes[pfx.fp_proto]--;
+  lm->n_route_dels++;
+}
+
+/*
+ * Neighbours
+ *
+ * They are entered as linux-nl enters the ones it reads from Linux, and they
+ * are not the plugin's: a client never deletes one, linux-nl does when Linux
+ * drops it.
+ */
+
+void
+cradle_l3_set_neighbor (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  lcp_itf_pair_t *lip;
+  mac_address_t mac;
+  ip_address_t ip;
+  l3_err_t e;
+  int rv;
+
+  if ((lip = l3_pair_find (r->set_neighbor.oif_index, r->set_neighbor.oif, &e)) == 0)
+    {
+      cradle_req_fail (r, e.status, e.msg);
+      return;
+    }
+
+  clib_memset (&ip, 0, sizeof (ip));
+  ip_addr_version (&ip) = r->set_neighbor.ip.is_ip6 ? AF_IP6 : AF_IP4;
+  l3_mk_addr (&r->set_neighbor.ip, &ip_addr_46 (&ip));
+
+  if (ip46_address_is_multicast (&ip_addr_46 (&ip)))
+    return;
+
+  mac_address_from_bytes (&mac, r->set_neighbor.mac);
+
+  vlib_worker_thread_barrier_sync (vm);
+  rv = ip_neighbor_add (&ip, &mac, lip->lip_phy_sw_if_index, IP_NEIGHBOR_FLAG_DYNAMIC, 0);
+  vlib_worker_thread_barrier_release (vm);
+
+  if (rv)
+    {
+      l3_fail (&e, CRADLE_STATUS_INTERNAL, "%U on %U: error %d", format_ip_address, &ip,
+	       format_vnet_sw_if_index_name, vnet_get_main (), lip->lip_phy_sw_if_index, rv);
+      cradle_req_fail (r, e.status, e.msg);
+      return;
+    }
+
+  lm->n_neighbor_sets++;
+}
+
+/*
+ * What a client reads
+ */
+
+void
+cradle_l3_get_fib_summary (vlib_main_t *vm, cradle_req_t *r)
+{
+  r->get_fib_summary.routes4 = cradle_l3_main.n_routes[FIB_PROTOCOL_IP4];
+}
+
+static void
+l3_dump_nexthop (cradle_dump_entry_t *de, cradle_nexthop_t *nh)
+{
+  de->id = nh->id;
+  de->has_gateway = nh->has_gateway;
+  if (nh->has_gateway)
+    l3_mk_ip (&nh->gateway, nh->is_ip6, 0, &de->gateway);
+  de->oif = nh->oif_index;
+  de->backup_id = nh->backup_id;
+  de->nh_flags = (nh->is_ip6 ? CRADLE_NH_F_V6 : 0) | (nh->has_gateway ? 0 : CRADLE_NH_F_ONLINK) |
+		 (nh->encap & CRADLE_NH_ENCAP_MPLS ? CRADLE_NH_F_MPLS : 0) |
+		 (nh->encap & CRADLE_NH_ENCAP_SRV6 ? CRADLE_NH_F_SRV6 : 0) |
+		 (nh->encap & CRADLE_NH_ENCAP_GTP ? CRADLE_NH_F_GTP : 0);
+}
+
+/* One part of the routes of a family in a table, from the FIB entry which
+   the cursor names. */
+static int
+l3_dump_routes (cradle_req_t *r, fib_protocol_t fproto)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  u64 end = (u64) vec_len (lm->route_pages) << CRADLE_ROUTE_PAGE_LOG2;
+  u64 fei = r->dump.cursor;
+  u32 n_slots = 0;
+
+  for (; fei < end; fei++)
+    {
+      cradle_route_state_t *page = lm->route_pages[fei >> CRADLE_ROUTE_PAGE_LOG2], *st;
+      cradle_dump_entry_t *de;
+      const fib_prefix_t *pfx;
+      cradle_nexthop_t *nh;
+
+      if (r->dump.n_entries >= CRADLE_DUMP_PART_ENTRIES || n_slots >= CRADLE_DUMP_PART_SLOTS)
+	break;
+
+      if (page == 0)
+	{
+	  fei |= CRADLE_ROUTE_PAGE_SIZE - 1;
+	  n_slots += CRADLE_ROUTE_PAGE_SIZE / 16;
+	  continue;
+	}
+
+      n_slots++;
+      st = page + (fei & (CRADLE_ROUTE_PAGE_SIZE - 1));
+      if (!st->is_valid)
+	continue;
+
+      pfx = fib_entry_get_prefix (fei);
+      if (pfx->fp_proto != fproto ||
+	  fib_table_get_table_id (fib_entry_get_fib_index (fei), fproto) != r->dump.table_id)
+	continue;
+
+      if ((de = cradle_req_add_dump_entry (r)) == 0)
+	return -1;
+
+      de->is_route = 1;
+      l3_mk_ip (&pfx->fp_addr, fproto == FIB_PROTOCOL_IP6, pfx->fp_len, &de->prefix);
+      de->table_id = r->dump.table_id;
+      de->id = st->nexthop_id;
+      de->flags = st->is_group ? CRADLE_FIB_F_ECMP : 0;
+
+      if (r->dump.resolve && !st->is_group && (nh = l3_nexthop_find (st->nexthop_id)))
+	{
+	  de->has_nexthop = 1;
+	  l3_dump_nexthop (de, nh);
+	}
+    }
+
+  r->dump.cursor = fei;
+  r->dump.is_last = fei >= end;
+  return 0;
+}
+
+/* The nexthops, then the groups. The cursor is an index of the pool, with
+   its highest bit set once the groups are reached. */
+static int
+l3_dump_nexthops (cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  const u64 in_groups = 1ULL << 63;
+  u64 i = r->dump.cursor & ~in_groups;
+  cradle_dump_entry_t *de;
+
+  if (!(r->dump.cursor & in_groups))
+    {
+      for (; i < pool_len (lm->nexthops); i++)
+	{
+	  if (r->dump.n_entries >= CRADLE_DUMP_PART_ENTRIES)
+	    {
+	      r->dump.cursor = i;
+	      return 0;
+	    }
+	  if (pool_is_free_index (lm->nexthops, i))
+	    continue;
+	  if ((de = cradle_req_add_dump_entry (r)) == 0)
+	    return -1;
+	  l3_dump_nexthop (de, pool_elt_at_index (lm->nexthops, i));
+	}
+      i = 0;
+    }
+
+  for (; i < pool_len (lm->groups); i++)
+    {
+      cradle_group_t *g;
+
+      if (r->dump.n_entries >= CRADLE_DUMP_PART_ENTRIES)
+	{
+	  r->dump.cursor = in_groups | i;
+	  return 0;
+	}
+      if (pool_is_free_index (lm->groups, i))
+	continue;
+      g = pool_elt_at_index (lm->groups, i);
+      /* the contract tells a group from a nexthop by its members, so one
+	 without any cannot be said */
+      if (vec_len (g->members) == 0)
+	continue;
+      if ((de = cradle_req_add_dump_entry (r)) == 0)
+	return -1;
+      de->id = g->id;
+      if (cradle_dump_entry_set_members (de, g->members, vec_len (g->members)) < 0)
+	return -1;
+    }
+
+  r->dump.is_last = 1;
+  return 0;
+}
+
+/* A dump is not a snapshot: what changes between two of its parts is in it
+   or not. */
+void
+cradle_l3_dump (vlib_main_t *vm, cradle_req_t *r)
+{
+  int rv;
+
+  switch (r->dump.table)
+    {
+    case CRADLE_DUMP_IPV4:
+      rv = l3_dump_routes (r, FIB_PROTOCOL_IP4);
+      break;
+    case CRADLE_DUMP_IPV6:
+      rv = l3_dump_routes (r, FIB_PROTOCOL_IP6);
+      break;
+    case CRADLE_DUMP_NEXTHOP:
+      rv = l3_dump_nexthops (r);
+      break;
+    default:
+      cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "VPP does not have this table yet");
+      return;
+    }
+
+  if (rv < 0)
+    cradle_req_fail (r, CRADLE_STATUS_RESOURCE_EXHAUSTED, "out of memory");
+}
+
+int
+cradle_l3_add_stats (cradle_req_t *r)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  struct
+  {
+    char *name;
+    u64 value;
+  } stats[] = {
+    { "routes4", lm->n_routes[FIB_PROTOCOL_IP4] },
+    { "routes6", lm->n_routes[FIB_PROTOCOL_IP6] },
+    { "nexthops", pool_elts (lm->nexthops) },
+    { "nexthop_groups", pool_elts (lm->groups) },
+    { "tables", pool_elts (lm->tables) },
+    { "ports", pool_elts (lm->ports) },
+    { "route_adds", lm->n_route_adds },
+    { "route_dels", lm->n_route_dels },
+    { "route_dels_absent", lm->n_route_dels_absent },
+    { "route_skips", lm->n_route_skips },
+    { "route_errors", lm->n_route_errors },
+    { "neighbor_sets", lm->n_neighbor_sets },
+    { "port_binds", lm->n_port_binds },
+    { "flushes", lm->n_flushes },
+    { "flushed_routes", lm->n_flushed_routes },
+  };
+
+  for (int i = 0; i < ARRAY_LEN (stats); i++)
+    if (cradle_req_add_stat (r, stats[i].name, stats[i].value) < 0)
+      return -1;
+
+  return 0;
+}
+
+/*
+ * The flush
+ */
+
+int
+cradle_l3_is_empty (void)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  return lm->n_routes[FIB_PROTOCOL_IP4] + lm->n_routes[FIB_PROTOCOL_IP6] +
+	   pool_elts (lm->nexthops) + pool_elts (lm->groups) + pool_elts (lm->tables) +
+	   pool_elts (lm->ports) ==
+	 0;
+}
+
+void
+cradle_l3_flush_start (void)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  lm->is_flushing = 1;
+  lm->flush_page = 0;
+  lm->flush_slot = 0;
+  lm->n_flushes++;
+}
+
+/* The routes go first, a slice at a time. The rest is little and is done at
+   once. */
+static int
+l3_flush_step (vlib_main_t *vm, f64 deadline)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_nexthop_t *nh;
+  cradle_table_t *t;
+  cradle_port_t *port;
+  cradle_group_t *g;
+  u32 n = 0;
+
+  for (; lm->flush_page < vec_len (lm->route_pages); lm->flush_page++, lm->flush_slot = 0)
+    {
+      cradle_route_state_t *page = lm->route_pages[lm->flush_page];
+
+      if (page == 0)
+	continue;
+
+      for (; lm->flush_slot < CRADLE_ROUTE_PAGE_SIZE; lm->flush_slot++)
+	{
+	  if (!page[lm->flush_slot].is_valid)
+	    continue;
+
+	  if ((++n & CRADLE_TIME_CHECK_MASK) == 0 && vlib_time_now (vm) > deadline)
+	    return 0;
+
+	  page[lm->flush_slot].is_valid = 0;
+	  fib_table_entry_delete_index (
+	    ((fib_node_index_t) lm->flush_page << CRADLE_ROUTE_PAGE_LOG2) + lm->flush_slot,
+	    lm->fib_src);
+	  lm->n_flushed_routes++;
+	}
+
+      clib_mem_free (page);
+      lm->route_pages[lm->flush_page] = 0;
+    }
+
+  vec_free (lm->route_pages);
+  lm->n_routes[FIB_PROTOCOL_IP4] = lm->n_routes[FIB_PROTOCOL_IP6] = 0;
+
+  pool_foreach (nh, lm->nexthops)
+    vec_free (nh->oif);
+  pool_free (lm->nexthops);
+  hash_free (lm->nexthop_by_id);
+
+  pool_foreach (g, lm->groups)
+    vec_free (g->members);
+  pool_free (lm->groups);
+  hash_free (lm->group_by_id);
+
+  /* the interfaces leave the tables before the tables are given up */
+  pool_foreach (port, lm->ports)
+    {
+      l3_err_t e;
+
+      if (l3_port_unbind (vm, port, &e) < 0)
+	log_err ("flush: %s", e.msg);
+      vec_free (port->name);
+    }
+  pool_free (lm->ports);
+  hash_free (lm->port_by_name);
+  lm->port_by_name = hash_create_string (0, sizeof (uword));
+
+  pool_foreach (t, lm->tables)
+    l3_table_unlock (t);
+  pool_free (lm->tables);
+  hash_free (lm->table_by_id);
+
+  lm->is_flushing = 0;
+  return 1;
+}
+
+/* The workers are stopped for a slice of the flush. For each route it takes
+   away the FIB waits until every worker has been round its loop once,
+   unless they are stopped: with two idle workers that made 12 s of the
+   removal of a million routes, and a worker which is busy takes longer to
+   come round. Stopped, they miss half a millisecond at a time, and VPP
+   leaves them a millisecond to run before they are stopped again. */
+int
+cradle_l3_flush_step (vlib_main_t *vm, f64 deadline)
+{
+  int is_done;
+
+  vlib_worker_thread_barrier_sync (vm);
+  is_done = l3_flush_step (vm, deadline);
+  vlib_worker_thread_barrier_release (vm);
+
+  return is_done;
+}
+
+/*
+ * Start
+ */
+
+void
+cradle_l3_start (vlib_main_t *vm)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  plugin_main_t *pm = &vlib_plugin_main;
+
+  lm->port_by_name = hash_create_string (0, sizeof (uword));
+
+  /* The functions of linux-cp are in a library which its plugin brings.
+     They are looked up, not linked, so that this plugin loads without it. */
+#define _(f, name) lm->f = vlib_get_plugin_symbol ("linux_cp_plugin.so", name)
+  _ (lcp_pair_find_by_vif, "lcp_itf_pair_find_by_vif");
+  _ (lcp_pair_get, "lcp_itf_pair_get");
+  _ (lcp_pair_walk, "lcp_itf_pair_walk");
+  _ (lcp_set_netlink_processing_active, "lcp_set_netlink_processing_active");
+  _ (lcp_get_netlink_processing_active, "lcp_get_netlink_processing_active");
+#undef _
+
+  if (lm->lcp_pair_find_by_vif == 0 || lm->lcp_pair_get == 0 || lm->lcp_pair_walk == 0 ||
+      lm->lcp_set_netlink_processing_active == 0 || lm->lcp_get_netlink_processing_active == 0)
+    {
+      lm->lcp_pair_find_by_vif = 0;
+      lm->lcp_pair_get = 0;
+      lm->lcp_pair_walk = 0;
+      lm->lcp_set_netlink_processing_active = 0;
+      lm->lcp_get_netlink_processing_active = 0;
+      log_warn ("the linux-cp plugin is not loaded: calls which name an interface are refused");
+    }
+
+  lm->has_linux_nl = hash_get_mem (pm->plugin_by_name_hash, "linux_nl_plugin.so") != 0;
+}
+
+static clib_error_t *
+cradle_l3_init (vlib_main_t *vm)
+{
+  cradle_l3_main.fib_src =
+    fib_source_allocate ("cradle", CRADLE_FIB_SOURCE_PRIORITY, FIB_SOURCE_BH_API);
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (cradle_l3_init);

@@ -8,9 +8,10 @@ VPP, so that a routing control plane which speaks that contract, zebra-rs,
 programs VPP without a daemon in between. The service is defined by
 ``proto/cradle.proto``.
 
-This is the skeleton of the plugin: the server, the hand-off of the calls to
-the main thread, and ``GetStats``. Every other RPC answers ``UNIMPLEMENTED``.
-Nothing is programmed into the FIB yet.
+What the plugin executes is the routed part of the contract: ports as
+routed interfaces in a VRF, nexthops and their groups, IPv4 and IPv6 routes,
+neighbours, and the dump of what it was given. A call for anything else,
+MPLS, SRv6, bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
 
 The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
 
@@ -57,6 +58,32 @@ With a YAML startup configuration:
 runtime directory of VPP if it is not given. It must be an absolute path.
 The server listens on a Unix socket only, never on TCP.
 
+The plugin works next to linux-cp and linux-nl, and needs this of them:
+
+.. code-block:: text
+
+   plugins {
+     plugin linux_cp_plugin.so { enable }
+     plugin linux_nl_plugin.so { enable }
+   }
+
+   linux-nl { no-route-sync }
+
+   statseg { size 1G }
+
+* The contract names an interface as Linux does, by its name or its ifindex.
+  The plugin finds the VPP interface through the pair linux-cp has for it. A
+  call which names an interface without a pair answers
+  ``FAILED_PRECONDITION``, as every such call does without linux-cp.
+* linux-nl keeps mirroring links, addresses and neighbours from the kernel.
+  ``no-route-sync`` stops it from mirroring routes, which the client of this
+  plugin installs in the kernel as well: without the option each of them is
+  in the FIB twice, once from each source.
+* VPP counts packets and bytes for every route in its statistics segment,
+  and aborts when the segment is full. The default of 32 MB holds less than
+  a million routes: with a million IPv4 routes 38 MB of it were in use, and
+  340 MB of the main heap.
+
 The socket
 ----------
 
@@ -76,6 +103,113 @@ zebra-rs is pointed at it with:
 
    system cradle grpc-endpoint unix:/run/vpp/cradle.sock
 
+What the calls do
+-----------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - RPC
+     - In VPP
+   * - ``SetNexthop``
+     - Kept by its id until a route uses it. With a gateway and an
+       interface it is a path to that neighbour; with a gateway alone a
+       path which the FIB resolves in the table of the route; with an
+       interface alone the prefix is on that link. A nexthop with labels,
+       segments or a tunnel is kept as well, and a route which uses it
+       answers ``UNIMPLEMENTED``. ``backup_id`` is kept and not used.
+   * - ``SetNexthopGroup``
+     - Kept by its id. The paths of its members are the paths of a route
+       which uses it; a member which is there twice is one path of twice
+       the weight.
+   * - ``AddRoute4``, ``AddRoute6``
+     - The route is added to the table ``vrf_table_id`` under the FIB
+       source ``cradle``, or replaced if it is there. ``FIB_F_ECMP`` in
+       the flags says that ``nexthop_id`` is the id of a group; the other
+       flags are not read. ``NOT_FOUND`` if the nexthop, the group or a
+       member was not set.
+   * - ``AddRoute4Batch``
+     - Each route as by ``AddRoute4``. The status is that of the first
+       route which failed, with the number of those which did; the others
+       are added.
+   * - ``DelRoute4``, ``DelRoute6``
+     - The route is removed. One which is not there is not an error.
+   * - ``SetNeighbor4``, ``SetNeighbor6``
+     - A neighbour of the interface, as linux-nl would have learnt it.
+   * - ``SetPort``
+     - The interface is bound to the table ``vrf_id`` for both families,
+       see `Ports and VRFs`_. A bridged port answers ``UNIMPLEMENTED``.
+   * - ``DelPort``
+     - The interface goes back to the default table. A port which was not
+       set is not an error.
+   * - ``Dump``
+     - The routes of a family, with the nexthop of each if ``resolve`` is
+       set, or the nexthops and groups. Routes are read back from the FIB
+       in parts between which the main loop runs, so the dump is not a
+       snapshot. A dump of anything else, such as the label table,
+       answers ``UNIMPLEMENTED``.
+   * - ``GetFibSummary``
+     - The number of IPv4 routes of the plugin.
+   * - ``GetStats``
+     - The counters of the plugin, see `Showing the state`_.
+
+A table of VPP has the id of the table of Linux. Table 0 is the default
+table of VPP, the main table of Linux. Any other is made when a route or a
+port first names it and deleted when the client goes, see `Clients`_.
+
+The source ``cradle`` ranks above that of linux-nl and below the routes of
+the interfaces: a prefix which an address of VPP puts on a link stays there
+whatever the client sends for it.
+
+Routes to multicast prefixes and to the link-local prefix of IPv6 are
+answered ``OK`` and not added. VPP forwards those by itself, and linux-nl
+leaves them out too.
+
+A nexthop is kept until its client goes: the client never deletes one, and
+sets the id again for a route to come. A group is forgotten with the last
+route which uses it. Setting an id again changes what later routes get and
+leaves the routes which were added with it as they are.
+
+The plugin keeps no copy of the routes. It adds them to the FIB of VPP and
+remembers the id each was added with, by the index of the FIB entry.
+
+Ports and VRFs
+--------------
+
+linux-nl does not look at the master of an interface: with it alone, an
+interface which Linux has in a VRF stays in the default table of VPP.
+``SetPort`` moves it. VPP binds an interface to a table only while it has
+no address, so the plugin takes the addresses off, binds the interface for
+IPv4 and for IPv6, and puts them back, with linux-cp told not to copy any
+of it to Linux. It moves two more things which VPP and linux-nl tie to the
+table an interface is in and leave behind: the interface's place in the
+multicast routes linux-nl accepts packets by, and, when IPv6 is enabled on
+it, in those of the groups of the link, without which neighbour discovery
+stops in the new table.
+
+Linux removes the global IPv6 addresses of an interface when it is put in a
+VRF. Whoever configured them puts them back, as zebra-rs does, and linux-nl
+mirrors them once more, into the table the interface is in by then.
+
+Clients
+-------
+
+VPP outlives its control plane, and what one process programmed is not what
+the next one wants: its nexthop ids start again from 1. So a client names
+itself, with the gRPC metadata ``cradle-client-instance`` on every call: a
+number which differs for each start of the client and is not 0, such as the
+time it started. The plugin compares it and reads nothing else from it.
+
+The first call under another name than the last removes everything before
+it is executed: the routes, the nexthops and groups, the bindings of the
+ports, and the tables. A million routes are removed in 0.4 s, in 0.8 s when
+VPP has workers, in slices, and that call waits for it. Calls without the
+metadata belong to whichever client is there, and remove nothing.
+
+This is the other half of ``engine_start_time``, by which a client tells
+that VPP started again, see `Showing the state`_.
+
 Threads
 -------
 
@@ -91,13 +225,44 @@ apart from VPP, and the code is split along them, see ``bridge.h``:
 
 The process node works in slices of at most 64 calls or 500 microseconds
 and then lets the main loop run, so a burst of calls does not hold up the
-CLI, the API or the timers.
+CLI, the API or the timers. A batch of routes, a dump and the removal of
+what a client left are spread over as many slices as they need. A slice is
+longer than that when a pool of the FIB has to grow: 28 ms was the longest
+while a million routes were added.
+
+Routes are added and removed while the workers run, as by the API of VPP.
+What VPP does by itself then applies. It stops the workers while a pool of
+the FIB grows, and those are the long slices: a ping through the workers
+waited 28 ms at most while the first million routes were added, and none
+was lost. And for each route it takes away it waits until every worker has
+been round its loop once.
+
+The removal of what a client left would wait a million times: 12 s with two
+idle workers, more with busy ones. It stops the workers for each of its
+slices instead, and lets them run for a millisecond after each, which is
+what VPP asks for between two stops. Pings through the workers lost nothing
+while a million routes were removed, and waited 2 ms at most.
+
+Moving a port, a new table and a neighbour stop the workers too: 7 ms for
+the first port of a table.
+
+While an input node polls, VPP looks at its file descriptors once in 1024
+turns of the main loop. The node ``cradle-wake`` looks at the queue of the
+calls in every turn, so that a call does not wait for that. With no input
+node polling on the main thread, as when the interfaces are on workers, the
+main loop sleeps instead, and is woken through the file descriptor. It
+would also sleep each time the process steps aside in the middle of a batch
+or a removal, until its next timer, so the process tells it not to, and to
+look at its file descriptors in that turn: the CLI, the API and linux-nl
+are served between two slices.
 
 The control thread and the threads of grpc++ are created once the main loop
-runs. They inherit the CPU affinity of the main thread, so they share the
-main core and stay off the cores of the workers. They block the signals
-which VPP handles on its own threads; a fault on one of them is still
-reported by VPP.
+runs. They run on the CPUs VPP was started on less those its own threads
+are pinned to, ``show cradle`` says which. On the CPU of the main thread,
+which is where a new thread starts out, they would wait for a main loop
+which polls and never sleeps: one call in twelve then took 4 ms. They block
+the signals which VPP handles on its own threads; a fault on one of them is
+still reported by VPP.
 
 When VPP stops, the calls which were accepted and not executed are answered
 with ``UNAVAILABLE``, the server is shut down and its threads are joined
@@ -114,10 +279,36 @@ Showing the state
    vpp# show cradle
    socket:        /run/vpp/cradle.sock
    server:        listening
-   calls:         40001 executed, 40001 ok, 0 failed, 0 refused
-     GetStats     40001
-   main thread:   27738 wakeups, 27737 slices, longest 48 us
-   pending:       0 now, 8 at most
+   calls:         57 executed, 57 ok, 0 failed, 0 refused, 0 invalid
+     GetStats         44
+     SetNexthop       2
+     AddRoute         5
+     SetNeighbor      6
+   main thread:   58 wakeups, 57 slices, longest 174 us
+   gRPC threads:  on CPU 0-8, 10-11
+   pending:       0 now, 1 at most
+   client:        instance 1796730195970285429, 1 sessions
+   linux-cp:      found, with linux-nl
+   routes:        2 ip4, 2 ip6, source cradle
+                  5 added, 0 deleted, 0 not there, 0 left to VPP, 0 failed
+   nexthops:      2, 0 groups
+   ports:         0, 1 tables, 0 moves of an interface
+   neighbours:    6 set
+   flushes:       0, 0 routes removed
+
+   vpp# show cradle nexthops
+   nexthop 1: via 10.0.12.2 ifindex 7, 2 routes
+   nexthop 2: via fe80::fe:eff:fede:23f2 ifindex 7, 2 routes
+
+   vpp# show cradle ports
+   port e1: tap1, table 1
+   table 0: ip4 fib 0, ip6 fib 0
+   table 1: ip4 fib 1, ip6 fib 2
+
+A call is ``failed`` when the main thread refused it, ``invalid`` when an
+argument could not be read, which is answered without the main thread, and
+``refused`` when VPP was stopping. The routes themselves are in ``show ip
+fib`` and ``show ip6 fib``, under the source ``cradle``.
 
 ``GetStats`` returns the same counters. It is the call which zebra-rs probes
 an engine with.
@@ -132,16 +323,31 @@ Testing
 -------
 
 ``cradle_test_client`` is built next to the plugin and is not installed. It
-calls ``GetStats``, checks that an RPC which VPP does not have answers
-``UNIMPLEMENTED``, and loads the server from several threads:
+makes the calls of the plugin one at a time, and loads it:
 
 .. code-block:: console
 
    $ cradle_test_client /run/vpp/cradle.sock stats
-   $ cradle_test_client /run/vpp/cradle.sock unimplemented
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 1 via 10.0.12.2 ifindex 7
+   $ cradle_test_client /run/vpp/cradle.sock route add 10.0.2.0/24 1
+   $ cradle_test_client /run/vpp/cradle.sock dump ipv4 resolve
+   $ cradle_test_client /run/vpp/cradle.sock port set e1 100
+   $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
+   $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
    $ cradle_test_client /run/vpp/cradle.sock bench 20000 8
 
-``test/asf/test_cradle.py`` runs it against a VPP of the test framework.
+``load`` adds or deletes that many /24 routes, one ``AddRoute4`` or one
+``AddRoute4Batch`` at a time, and asks for the statistics every 5 ms
+meanwhile to tell how long an unrelated call waits. ``--instance`` names the
+client, and gives its calls two minutes instead of five seconds, for what
+the first of them may have to wait for. Without arguments it lists its
+commands.
+
+``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
+the server, routes, groups, tables, the refusals and a new client. There is
+no linux-cp in it, so its nexthops are gateways without an interface. Ports
+and interfaces are tested with zebra-rs as the client, by the features
+``vpp_cradle`` and ``vpp_vrf_cradle`` of its BDD suite.
 
 The proto
 ---------

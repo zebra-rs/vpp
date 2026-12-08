@@ -27,20 +27,55 @@ using Clock = std::chrono::steady_clock;
 static int
 usage ()
 {
-  fprintf (stderr, "usage: cradle_test_client <socket> stats\n"
-		   "       cradle_test_client <socket> unimplemented\n"
-		   "       cradle_test_client <socket> bench <calls> <threads>\n"
-		   "\n"
-		   "stats          calls GetStats and prints the counters\n"
-		   "unimplemented  expects UNIMPLEMENTED from an RPC VPP does not have\n"
-		   "bench          calls GetStats <calls> times from <threads> threads\n");
+  fprintf (
+    stderr,
+    "usage: cradle_test_client [--instance <n>] <socket> <command>\n"
+    "\n"
+    "--instance <n>  names the client, as a control plane does: a call with\n"
+    "                another number than the one before starts a new session\n"
+    "\n"
+    "stats                                    GetStats\n"
+    "summary                                  GetFibSummary\n"
+    "unimplemented                            expects UNIMPLEMENTED from an RPC VPP does not have\n"
+    "bench <calls> <threads>                  GetStats <calls> times from <threads> threads\n"
+    "port set <name> <table> | port del <name>\n"
+    "nexthop <id> [via <address>] [ifindex <n>] [dev <name>] [label <n>]\n"
+    "group <id> <nexthop-id>...\n"
+    "route add <prefix> <id> [table <id>] [group]\n"
+    "route del <prefix> [table <id>]\n"
+    "neighbor <address> <mac> ifindex <n>\n"
+    "dump ipv4|ipv6|nexthop [table <id>] [resolve] [count]\n"
+    "load <count> <id> [batch <n>] [table <id>] [del]\n"
+    "                                         adds, or deletes, <count> prefixes of 24 bits from\n"
+    "                                         1.0.0.0 on, one call at a time or <n> in a call,\n"
+    "                                         and probes with GetStats meanwhile\n");
   return 2;
 }
 
+/* what --instance gave, sent with every call */
+static std::string client_instance;
+
+/* The first call of a client which names itself waits until what the last
+   one left is removed, so such a client waits longer. */
 static void
-set_deadline (grpc::ClientContext *ctx)
+set_deadline (grpc::ClientContext *ctx, int seconds = 5)
 {
-  ctx->set_deadline (std::chrono::system_clock::now () + std::chrono::seconds (5));
+  if (!client_instance.empty ())
+    {
+      seconds = std::max (seconds, 120);
+      ctx->AddMetadata ("cradle-client-instance", client_instance);
+    }
+  ctx->set_deadline (std::chrono::system_clock::now () + std::chrono::seconds (seconds));
+}
+
+static int
+report (const char *what, const grpc::Status &s)
+{
+  if (s.ok ())
+    return 0;
+
+  fprintf (stderr, "%s: status %d: %s\n", what, s.error_code (), s.error_message ().c_str ());
+  return 1;
 }
 
 static int
@@ -68,20 +103,440 @@ static int
 unimplemented (Cradle::Stub *stub)
 {
   grpc::ClientContext ctx;
-  cradle::v1::FibSummaryRequest req;
-  cradle::v1::FibSummary reply;
+  cradle::v1::IlmDel req;
+  cradle::v1::Empty reply;
   grpc::Status s;
 
   set_deadline (&ctx);
-  s = stub->GetFibSummary (&ctx, req, &reply);
+  s = stub->DelIlm (&ctx, req, &reply);
   if (s.error_code () != grpc::StatusCode::UNIMPLEMENTED)
     {
-      fprintf (stderr, "GetFibSummary: status %d, expected UNIMPLEMENTED\n", s.error_code ());
+      fprintf (stderr, "DelIlm: status %d, expected UNIMPLEMENTED\n", s.error_code ());
       return 1;
     }
 
-  printf ("GetFibSummary: UNIMPLEMENTED\n");
+  printf ("DelIlm: UNIMPLEMENTED\n");
   return 0;
+}
+
+static int
+summary (Cradle::Stub *stub)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::FibSummaryRequest req;
+  cradle::v1::FibSummary reply;
+
+  set_deadline (&ctx);
+  if (report ("GetFibSummary", stub->GetFibSummary (&ctx, req, &reply)))
+    return 1;
+
+  printf ("fib4_mode %s\nroutes4 %llu\n", reply.fib4_mode ().c_str (),
+	  (unsigned long long) reply.routes4 ());
+  return 0;
+}
+
+static int
+port (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () == 3 && args[0] == "set")
+    {
+      cradle::v1::Port req;
+
+      req.set_name (args[1]);
+      req.set_l3 (true);
+      req.set_vrf_id (strtoul (args[2].c_str (), nullptr, 0));
+      return report ("SetPort", stub->SetPort (&ctx, req, &reply));
+    }
+
+  if (args.size () == 2 && args[0] == "del")
+    {
+      cradle::v1::PortDel req;
+
+      req.set_name (args[1]);
+      return report ("DelPort", stub->DelPort (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+static int
+nexthop (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Nexthop req;
+  cradle::v1::Empty reply;
+
+  if (args.empty () || args.size () % 2 == 0)
+    return usage ();
+
+  req.set_id (strtoul (args[0].c_str (), nullptr, 0));
+  for (size_t i = 1; i + 1 < args.size (); i += 2)
+    {
+      const std::string &value = args[i + 1];
+
+      if (args[i] == "via")
+	{
+	  req.set_gateway (value);
+	  req.set_v6 (value.find (':') != std::string::npos);
+	}
+      else if (args[i] == "ifindex")
+	req.set_oif_index (strtoul (value.c_str (), nullptr, 0));
+      else if (args[i] == "dev")
+	req.set_oif (value);
+      else if (args[i] == "label")
+	req.add_labels (strtoul (value.c_str (), nullptr, 0));
+      else
+	return usage ();
+    }
+
+  set_deadline (&ctx);
+  return report ("SetNexthop", stub->SetNexthop (&ctx, req, &reply));
+}
+
+static int
+group (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::NexthopGroup req;
+  cradle::v1::Empty reply;
+
+  if (args.empty ())
+    return usage ();
+
+  req.set_id (strtoul (args[0].c_str (), nullptr, 0));
+  for (size_t i = 1; i < args.size (); i++)
+    req.add_members (strtoul (args[i].c_str (), nullptr, 0));
+
+  set_deadline (&ctx);
+  return report ("SetNexthopGroup", stub->SetNexthopGroup (&ctx, req, &reply));
+}
+
+static int
+route (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+  bool is_add = !args.empty () && args[0] == "add";
+  size_t i = is_add ? 3 : 2;
+  bool is_group = false;
+  uint32_t table = 0;
+
+  if (args.size () < i || (!is_add && args[0] != "del"))
+    return usage ();
+
+  const std::string &prefix = args[1];
+  bool is_ip6 = prefix.find (':') != std::string::npos;
+
+  for (; i < args.size (); i++)
+    {
+      if (args[i] == "table" && i + 1 < args.size ())
+	table = strtoul (args[++i].c_str (), nullptr, 0);
+      else if (args[i] == "group" && is_add)
+	is_group = true;
+      else
+	return usage ();
+    }
+
+  set_deadline (&ctx);
+
+  if (is_add)
+    {
+      uint32_t id = strtoul (args[2].c_str (), nullptr, 0);
+
+      if (is_ip6)
+	{
+	  cradle::v1::Route6 req;
+
+	  req.set_prefix (prefix);
+	  req.set_nexthop_id (id);
+	  req.set_flags (is_group ? 8 : 0);
+	  req.set_vrf_table_id (table);
+	  return report ("AddRoute6", stub->AddRoute6 (&ctx, req, &reply));
+	}
+
+      cradle::v1::Route4 req;
+
+      req.set_prefix (prefix);
+      req.set_nexthop_id (id);
+      req.set_flags (is_group ? 8 : 0);
+      req.set_vrf_table_id (table);
+      return report ("AddRoute4", stub->AddRoute4 (&ctx, req, &reply));
+    }
+
+  if (is_ip6)
+    {
+      cradle::v1::Route6Del req;
+
+      req.set_prefix (prefix);
+      req.set_vrf_table_id (table);
+      return report ("DelRoute6", stub->DelRoute6 (&ctx, req, &reply));
+    }
+
+  cradle::v1::Route4Del req;
+
+  req.set_prefix (prefix);
+  req.set_vrf_table_id (table);
+  return report ("DelRoute4", stub->DelRoute4 (&ctx, req, &reply));
+}
+
+static int
+neighbor (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  if (args.size () != 4 || args[2] != "ifindex")
+    return usage ();
+
+  uint32_t ifindex = strtoul (args[3].c_str (), nullptr, 0);
+
+  set_deadline (&ctx);
+
+  if (args[0].find (':') != std::string::npos)
+    {
+      cradle::v1::Neighbor6 req;
+
+      req.set_ip (args[0]);
+      req.set_mac (args[1]);
+      req.set_oif_index (ifindex);
+      return report ("SetNeighbor6", stub->SetNeighbor6 (&ctx, req, &reply));
+    }
+
+  cradle::v1::Neighbor4 req;
+
+  req.set_ip (args[0]);
+  req.set_mac (args[1]);
+  req.set_oif_index (ifindex);
+  return report ("SetNeighbor4", stub->SetNeighbor4 (&ctx, req, &reply));
+}
+
+static int
+dump (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::DumpRequest req;
+  cradle::v1::DumpEntry e;
+  bool count_only = false;
+  long n = 0;
+
+  if (args.empty ())
+    return usage ();
+
+  if (args[0] == "ipv4")
+    req.set_table (cradle::v1::DUMP_IPV4);
+  else if (args[0] == "ipv6")
+    req.set_table (cradle::v1::DUMP_IPV6);
+  else if (args[0] == "nexthop")
+    req.set_table (cradle::v1::DUMP_NEXTHOP);
+  else if (args[0] == "mpls")
+    req.set_table (cradle::v1::DUMP_MPLS);
+  else
+    return usage ();
+
+  for (size_t i = 1; i < args.size (); i++)
+    {
+      if (args[i] == "table" && i + 1 < args.size ())
+	req.set_vrf (strtoul (args[++i].c_str (), nullptr, 0));
+      else if (args[i] == "resolve")
+	req.set_resolve (true);
+      else if (args[i] == "count")
+	count_only = true;
+      else
+	return usage ();
+    }
+
+  set_deadline (&ctx, 120);
+
+  std::unique_ptr<grpc::ClientReader<cradle::v1::DumpEntry> > reader = stub->Dump (&ctx, req);
+
+  while (reader->Read (&e))
+    {
+      n++;
+      if (count_only)
+	continue;
+
+      if (e.has_fib ())
+	{
+	  const auto &f = e.fib ();
+
+	  printf ("%s table %u id %u flags %u", f.prefix ().c_str (), f.vrf (), f.nexthop_id (),
+		  f.flags ());
+	  if (f.has_nh ())
+	    printf (" via '%s' ifindex %u nh-flags %u", f.nh ().gateway ().c_str (), f.nh ().oif (),
+		    f.nh ().flags ());
+	  printf ("\n");
+	}
+      else if (e.has_nexthop ())
+	{
+	  const auto &h = e.nexthop ();
+
+	  if (h.group_size ())
+	    {
+	      printf ("group %u members", h.id ());
+	      for (uint32_t m : h.group ())
+		printf (" %u", m);
+	      printf ("\n");
+	    }
+	  else
+	    printf ("nexthop %u via '%s' ifindex %u flags %u backup %u\n", h.id (),
+		    h.gateway ().c_str (), h.oif (), h.flags (), h.backup_id ());
+	}
+    }
+
+  if (report ("Dump", reader->Finish ()))
+    return 1;
+
+  printf ("entries %ld\n", n);
+  return 0;
+}
+
+/* the i-th prefix of the load */
+static std::string
+load_prefix (long i)
+{
+  uint32_t a = (1u << 24) + ((uint32_t) i << 8);
+  char buf[32];
+
+  snprintf (buf, sizeof (buf), "%u.%u.%u.0/24", a >> 24, (a >> 16) & 255, (a >> 8) & 255);
+  return buf;
+}
+
+/* Adds or deletes routes as fast as the server takes them, one call in
+   flight, which is how a control plane which waits for each answer sends
+   them. A second thread probes with GetStats, as the control plane does, and
+   its latency is what a busy main thread costs a client. */
+static int
+load (const std::shared_ptr<grpc::Channel> &channel, const std::vector<std::string> &args)
+{
+  std::unique_ptr<Cradle::Stub> stub = Cradle::NewStub (channel);
+  long count, batch = 0, n_failed = 0;
+  uint32_t id, table = 0;
+  bool is_del = false;
+
+  if (args.size () < 2)
+    return usage ();
+
+  count = atol (args[0].c_str ());
+  id = strtoul (args[1].c_str (), nullptr, 0);
+
+  for (size_t i = 2; i < args.size (); i++)
+    {
+      if (args[i] == "batch" && i + 1 < args.size ())
+	batch = atol (args[++i].c_str ());
+      else if (args[i] == "table" && i + 1 < args.size ())
+	table = strtoul (args[++i].c_str (), nullptr, 0);
+      else if (args[i] == "del")
+	is_del = true;
+      else
+	return usage ();
+    }
+
+  if (count < 0 || count > (222L << 16) || (is_del && batch))
+    return usage ();
+
+  std::atomic<bool> done{ false };
+  std::vector<double> probes;
+  long probes_failed = 0;
+
+  std::thread prober ([&] {
+    std::unique_ptr<Cradle::Stub> probe_stub = Cradle::NewStub (channel);
+
+    while (!done.load ())
+      {
+	grpc::ClientContext ctx;
+	cradle::v1::StatsRequest req;
+	cradle::v1::StatsReply reply;
+	auto t0 = Clock::now ();
+
+	set_deadline (&ctx);
+	if (probe_stub->GetStats (&ctx, req, &reply).ok ())
+	  probes.push_back (std::chrono::duration<double> (Clock::now () - t0).count ());
+	else
+	  probes_failed++;
+
+	std::this_thread::sleep_for (std::chrono::milliseconds (5));
+      }
+  });
+
+  auto start = Clock::now ();
+  std::string first_error;
+
+  auto failed = [&] (const grpc::Status &s, long n) {
+    if (first_error.empty ())
+      first_error = "status " + std::to_string (s.error_code ()) + ": " + s.error_message ();
+    n_failed += n;
+  };
+
+  for (long i = 0; i < count;)
+    {
+      grpc::ClientContext ctx;
+      cradle::v1::Empty reply;
+      grpc::Status s;
+
+      set_deadline (&ctx, 60);
+
+      if (is_del)
+	{
+	  cradle::v1::Route4Del req;
+
+	  req.set_prefix (load_prefix (i++));
+	  req.set_vrf_table_id (table);
+	  s = stub->DelRoute4 (&ctx, req, &reply);
+	  if (!s.ok ())
+	    failed (s, 1);
+	}
+      else if (batch)
+	{
+	  cradle::v1::Route4Batch req;
+	  long n = std::min (batch, count - i);
+
+	  for (long j = 0; j < n; j++)
+	    {
+	      cradle::v1::Route4 *r = req.add_routes ();
+
+	      r->set_prefix (load_prefix (i++));
+	      r->set_nexthop_id (id);
+	      r->set_vrf_table_id (table);
+	    }
+	  s = stub->AddRoute4Batch (&ctx, req, &reply);
+	  if (!s.ok ())
+	    failed (s, 1);
+	}
+      else
+	{
+	  cradle::v1::Route4 req;
+
+	  req.set_prefix (load_prefix (i++));
+	  req.set_nexthop_id (id);
+	  req.set_vrf_table_id (table);
+	  s = stub->AddRoute4 (&ctx, req, &reply);
+	  if (!s.ok ())
+	    failed (s, 1);
+	}
+    }
+
+  double elapsed = std::chrono::duration<double> (Clock::now () - start).count ();
+
+  done.store (true);
+  prober.join ();
+
+  printf ("%s %ld routes, %ld calls failed, %.3f s, %.0f routes/s\n", is_del ? "deleted" : "added",
+	  count, n_failed, elapsed, count / elapsed);
+  if (!first_error.empty ())
+    printf ("first failure: %s\n", first_error.c_str ());
+
+  std::sort (probes.begin (), probes.end ());
+  if (!probes.empty ())
+    printf ("probes %zu ok, %ld failed, latency us: p50 %.0f p99 %.0f max %.0f\n", probes.size (),
+	    probes_failed, probes[probes.size () / 2] * 1e6,
+	    probes[probes.size () * 99 / 100] * 1e6, probes.back () * 1e6);
+
+  return n_failed ? 1 : 0;
 }
 
 static int
@@ -147,20 +602,49 @@ bench (const std::shared_ptr<grpc::Channel> &channel, long n_calls, long n_threa
 int
 main (int argc, char **argv)
 {
+  if (argc >= 3 && std::string (argv[1]) == "--instance")
+    {
+      client_instance = argv[2];
+      argv += 2;
+      argc -= 2;
+    }
+
   if (argc < 3)
     return usage ();
 
-  std::shared_ptr<grpc::Channel> channel =
-    grpc::CreateChannel (std::string ("unix:") + argv[1], grpc::InsecureChannelCredentials ());
+  grpc::ChannelArguments channel_args;
+
+  /* a batch of the load is larger than what a channel sends by default */
+  channel_args.SetMaxSendMessageSize (64 << 20);
+
+  std::shared_ptr<grpc::Channel> channel = grpc::CreateCustomChannel (
+    std::string ("unix:") + argv[1], grpc::InsecureChannelCredentials (), channel_args);
   std::unique_ptr<Cradle::Stub> stub = Cradle::NewStub (channel);
   std::string command = argv[2];
+  std::vector<std::string> args (argv + 3, argv + argc);
 
-  if (command == "stats" && argc == 3)
+  if (command == "stats" && args.empty ())
     return stats (stub.get ());
-  if (command == "unimplemented" && argc == 3)
+  if (command == "summary" && args.empty ())
+    return summary (stub.get ());
+  if (command == "unimplemented" && args.empty ())
     return unimplemented (stub.get ());
-  if (command == "bench" && argc == 5)
+  if (command == "bench" && args.size () == 2)
     return bench (channel, atol (argv[3]), atol (argv[4]));
+  if (command == "port")
+    return port (stub.get (), args);
+  if (command == "nexthop")
+    return nexthop (stub.get (), args);
+  if (command == "group")
+    return group (stub.get (), args);
+  if (command == "route")
+    return route (stub.get (), args);
+  if (command == "neighbor")
+    return neighbor (stub.get (), args);
+  if (command == "dump")
+    return dump (stub.get (), args);
+  if (command == "load")
+    return load (channel, args);
 
   return usage ();
 }

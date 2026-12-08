@@ -45,6 +45,16 @@ typedef enum
 {
   CRADLE_OP_NONE = 0,
   CRADLE_OP_GET_STATS,
+  CRADLE_OP_SET_PORT,
+  CRADLE_OP_DEL_PORT,
+  CRADLE_OP_SET_NEXTHOP,
+  CRADLE_OP_SET_NEXTHOP_GROUP,
+  CRADLE_OP_ADD_ROUTE,	     /* AddRoute4 and AddRoute6 */
+  CRADLE_OP_ADD_ROUTE_BATCH, /* AddRoute4Batch */
+  CRADLE_OP_DEL_ROUTE,	     /* DelRoute4 and DelRoute6 */
+  CRADLE_OP_SET_NEIGHBOR,    /* SetNeighbor4 and SetNeighbor6 */
+  CRADLE_OP_GET_FIB_SUMMARY,
+  CRADLE_OP_DUMP,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -56,6 +66,69 @@ typedef struct
   uint64_t packets;
 } cradle_stat_t;
 
+/* the name of an interface of Linux, with its 0 */
+#define CRADLE_IFNAME_LEN 16
+
+/* An address or a prefix, in network order. An IPv4 address is in the first
+   four bytes of addr. */
+typedef struct
+{
+  uint8_t is_ip6;
+  uint8_t len; /* of a prefix */
+  uint8_t addr[16];
+} cradle_ip_t;
+
+/* Route.flags, the FIB_F_* of the contract */
+#define CRADLE_FIB_F_BLACKHOLE (1 << 0)
+#define CRADLE_FIB_F_LOCAL     (1 << 1)
+#define CRADLE_FIB_F_CONNECTED (1 << 2)
+#define CRADLE_FIB_F_ECMP      (1 << 3) /* nexthop_id is the id of a group */
+
+/* NexthopInfo.flags, the NH_F_* of the contract */
+#define CRADLE_NH_F_V6	   (1 << 0)
+#define CRADLE_NH_F_ONLINK (1 << 1)
+#define CRADLE_NH_F_MPLS   (1 << 2)
+#define CRADLE_NH_F_SRV6   (1 << 3)
+#define CRADLE_NH_F_GTP	   (1 << 4)
+
+/* What a nexthop asks for beyond a gateway and an interface. */
+#define CRADLE_NH_ENCAP_MPLS  (1 << 0)
+#define CRADLE_NH_ENCAP_SRV6  (1 << 1)
+#define CRADLE_NH_ENCAP_GTP   (1 << 2)
+#define CRADLE_NH_ENCAP_VXLAN (1 << 3)
+
+typedef struct
+{
+  cradle_ip_t prefix;
+  uint32_t nexthop_id;
+  uint32_t flags;    /* CRADLE_FIB_F_* */
+  uint32_t table_id; /* 0 is the default table */
+} cradle_route_t;
+
+/* DumpRequest.table, the tables which VPP has */
+#define CRADLE_DUMP_IPV4    1
+#define CRADLE_DUMP_IPV6    2
+#define CRADLE_DUMP_NEXTHOP 5
+
+/* One entry of a dump: a route, with its nexthop if the client asked for it
+   and it has one, or a nexthop, or a group with its members. */
+typedef struct
+{
+  uint8_t is_route;
+  uint8_t has_nexthop; /* of a route: gateway, oif and nh_flags are filled in */
+  uint8_t has_gateway;
+  cradle_ip_t prefix; /* of a route */
+  uint32_t table_id;  /* of a route */
+  uint32_t flags;     /* of a route, CRADLE_FIB_F_* */
+  uint32_t id;	      /* of the nexthop or of the group */
+  cradle_ip_t gateway;
+  uint32_t oif;	     /* the ifindex of Linux */
+  uint32_t nh_flags; /* CRADLE_NH_F_* */
+  uint32_t backup_id;
+  uint32_t *members; /* of a group, allocated with malloc() */
+  uint32_t n_members;
+} cradle_dump_entry_t;
+
 /* One call. The arguments and the reply of each RPC are plain C. */
 typedef struct cradle_req
 {
@@ -64,6 +137,11 @@ typedef struct cradle_req
   uint32_t op;		   /* cradle_op_t */
   int32_t status;	   /* cradle_status_t, set by the main thread */
   char error[128];	   /* the message of a status which is not OK */
+
+  /* Which client sent the call: what it gave as cradle-client-instance, 0 if
+     it gave nothing. See the sessions of cradle.c. */
+  uint64_t client;
+
   union
   {
     struct
@@ -73,6 +151,86 @@ typedef struct cradle_req
       uint32_t n_entries;
       uint32_t n_alloc;
     } get_stats;
+
+    struct
+    {
+      char name[CRADLE_IFNAME_LEN];
+      uint32_t vrf_id;
+      uint32_t vlan;
+      uint8_t l3;
+    } set_port;
+
+    struct
+    {
+      char name[CRADLE_IFNAME_LEN];
+    } del_port;
+
+    struct
+    {
+      uint32_t id;
+      cradle_ip_t gateway;	   /* if has_gateway */
+      char oif[CRADLE_IFNAME_LEN]; /* used when oif_index is 0 */
+      uint32_t oif_index;	   /* the ifindex of Linux */
+      uint32_t backup_id;
+      uint8_t has_gateway;
+      uint8_t is_ip6;
+      uint8_t encap; /* CRADLE_NH_ENCAP_* */
+    } set_nexthop;
+
+    struct
+    {
+      uint32_t id;
+      const uint32_t *members; /* of the gRPC side */
+      uint32_t n_members;
+    } set_nexthop_group;
+
+    cradle_route_t add_route;
+
+    struct
+    {
+      const cradle_route_t *routes; /* of the gRPC side */
+      uint32_t n_routes;
+      /* of the main thread, which may need several slices for a batch */
+      uint32_t n_done;
+      uint32_t n_failed;
+    } add_route_batch;
+
+    struct
+    {
+      cradle_ip_t prefix;
+      uint32_t table_id;
+    } del_route;
+
+    struct
+    {
+      cradle_ip_t ip;
+      uint8_t mac[6];
+      char oif[CRADLE_IFNAME_LEN]; /* used when oif_index is 0 */
+      uint32_t oif_index;
+    } set_neighbor;
+
+    struct
+    {
+      /* the reply */
+      uint64_t routes4;
+    } get_fib_summary;
+
+    struct
+    {
+      uint32_t table; /* CRADLE_DUMP_* */
+      uint32_t table_id;
+      uint8_t resolve;
+
+      /* A dump is executed in parts. The main thread fills in one part of
+	 the reply with cradle_req_add_dump_entry() and says where the next
+	 one starts; the gRPC side sends the part and, unless it was the
+	 last, frees it and queues the request again. */
+      uint8_t is_last;
+      uint64_t cursor;
+      cradle_dump_entry_t *entries;
+      uint32_t n_entries;
+      uint32_t n_alloc;
+    } dump;
   };
 } cradle_req_t;
 
@@ -105,6 +263,11 @@ typedef struct
   /* counted by the gRPC side, read with cradle_counter_get() */
   uint64_t n_calls;   /* given to the main thread */
   uint64_t n_refused; /* answered UNAVAILABLE because VPP is stopping */
+  uint64_t n_invalid; /* answered INVALID_ARGUMENT, an argument was not read */
+
+  /* written by the control thread before state: the errno with which its
+     CPUs were refused, 0 if they were not */
+  int32_t affinity_errno;
 
   void *server; /* of the gRPC side */
 } cradle_bridge_t;
@@ -133,6 +296,13 @@ cradle_req_t *cradle_queue_take (cradle_queue_t *q);
 
 void cradle_queue_wake (cradle_queue_t *q);
 
+/* Whether something is queued, for the taker: one load, nothing is written. */
+static inline int
+cradle_queue_is_pending (cradle_queue_t *q)
+{
+  return __atomic_load_n (&q->head, __ATOMIC_RELAXED) != 0;
+}
+
 /* Clears the fd of the queue, to be called before cradle_queue_take(). */
 void cradle_queue_ack (cradle_queue_t *q);
 
@@ -144,6 +314,12 @@ void cradle_req_fail (cradle_req_t *r, cradle_status_t status, const char *error
 /* 0, or -1 without memory */
 int cradle_req_add_stat (cradle_req_t *r, const char *name, uint64_t packets);
 
+/* A new entry of the part of a dump, all zero, or 0 without memory. */
+cradle_dump_entry_t *cradle_req_add_dump_entry (cradle_req_t *r);
+
+/* Copies the members of a group into an entry. 0, or -1 without memory. */
+int cradle_dump_entry_set_members (cradle_dump_entry_t *e, const uint32_t *members, uint32_t n);
+
 /* Frees what the main thread allocated for the reply. */
 void cradle_req_free_reply (cradle_req_t *r);
 
@@ -153,6 +329,11 @@ typedef struct
 {
   const char *socket_path; /* absolute, where the server listens */
   uint32_t socket_mode;	   /* of the file of the socket, e.g. 0660 */
+
+  /* The CPUs the threads of the gRPC side run on. With none they stay where
+     a new thread is put, which is the CPU of the main thread. */
+  const uint32_t *cpus;
+  uint32_t n_cpus;
 } cradle_server_config_t;
 
 /* Creates the control thread, which starts the server. The outcome is in

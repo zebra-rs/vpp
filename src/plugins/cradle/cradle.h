@@ -18,10 +18,21 @@ typedef struct
   u32 process_node_index;
   u32 logged_state; /* the state of the server which was logged last */
   u8 is_started;
+  u8 is_signaled; /* cradle-wake woke the process, which has not run yet */
+
+  /* the CPUs of the threads of the gRPC side, see cradle_set_cpus() */
+  uword *cpu_bitmap;
+  u32 *cpus;
 
   /* When the plugin started, in nanoseconds since the epoch. A client tells
      from it that the engine it talks to is a new one, with nothing in it. */
   u64 start_time;
+
+  /* The client whose calls built what the plugin has: what it gave as
+     cradle-client-instance, 0 if it gave nothing. */
+  u64 client;
+  u64 n_sessions;
+  u64 n_flushed_logged; /* the routes whose removal was logged */
 
   /* taken from the queue and not executed yet, oldest first */
   cradle_req_t *pending;

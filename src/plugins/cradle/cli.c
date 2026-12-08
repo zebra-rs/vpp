@@ -3,12 +3,56 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/l3.h>
+
+static void
+show_cradle_nexthops (vlib_main_t *vm)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_nexthop_t *nh;
+  cradle_group_t *g;
+
+  pool_foreach (nh, lm->nexthops)
+    vlib_cli_output (vm, "nexthop %U", format_cradle_nexthop, nh);
+
+  pool_foreach (g, lm->groups)
+    vlib_cli_output (vm, "group %u: members %U, %u routes", g->id, format_vec32, g->members, "%u",
+		     g->n_routes);
+}
+
+static void
+show_cradle_ports (vlib_main_t *vm)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_port_t *port;
+  cradle_table_t *t;
+
+  pool_foreach (port, lm->ports)
+    vlib_cli_output (vm, "port %s: %U, table %u", port->name, format_vnet_sw_if_index_name,
+		     vnet_get_main (), port->sw_if_index, port->table_id);
+
+  pool_foreach (t, lm->tables)
+    vlib_cli_output (vm, "table %u: ip4 fib %u, ip6 fib %u", t->table_id,
+		     t->fib_index[FIB_PROTOCOL_IP4], t->fib_index[FIB_PROTOCOL_IP6]);
+}
 
 static clib_error_t *
 show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   cradle_main_t *cm = &cradle_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
   u32 state = cm->is_started ? cradle_bridge_get_state (&cm->bridge) : CRADLE_SERVER_STOPPED;
+
+  if (unformat (input, "nexthops"))
+    {
+      show_cradle_nexthops (vm);
+      return 0;
+    }
+  if (unformat (input, "ports"))
+    {
+      show_cradle_ports (vm);
+      return 0;
+    }
 
   vlib_cli_output (vm, "socket:        %s", cm->socket_name ? (char *) cm->socket_name : "-");
   vlib_cli_output (vm, "server:        %U", format_cradle_server_state, state);
@@ -18,23 +62,49 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (!cm->is_started)
     return 0;
 
-  vlib_cli_output (vm, "calls:         %lu executed, %lu ok, %lu failed, %lu refused",
+  vlib_cli_output (vm, "calls:         %lu executed, %lu ok, %lu failed, %lu refused, %lu invalid",
 		   cm->n_requests, cm->n_ok, cm->n_failed,
-		   cradle_counter_get (&cm->bridge.n_refused));
+		   cradle_counter_get (&cm->bridge.n_refused),
+		   cradle_counter_get (&cm->bridge.n_invalid));
 
   for (u32 op = CRADLE_OP_NONE + 1; op < CRADLE_N_OPS; op++)
     if (cm->n_per_op[op])
-      vlib_cli_output (vm, "  %-12U %lu", format_cradle_op, op, cm->n_per_op[op]);
+      vlib_cli_output (vm, "  %-16U %lu", format_cradle_op, op, cm->n_per_op[op]);
 
   vlib_cli_output (vm, "main thread:   %lu wakeups, %lu slices, longest %.0f us", cm->n_wakeups,
 		   cm->n_slices, cm->max_slice_time * 1e6);
+  if (vec_len (cm->cpus) && cm->bridge.affinity_errno == 0)
+    vlib_cli_output (vm, "gRPC threads:  on CPU %U", format_bitmap_list, cm->cpu_bitmap);
+  else
+    vlib_cli_output (vm, "gRPC threads:  on the CPU of the main thread");
   vlib_cli_output (vm, "pending:       %u now, %u at most", cm->n_pending, cm->max_pending);
+
+  if (cm->client)
+    vlib_cli_output (vm, "client:        instance %lu, %lu sessions", cm->client, cm->n_sessions);
+  else
+    vlib_cli_output (vm, "client:        none has named itself");
+  vlib_cli_output (vm, "linux-cp:      %s%s", lm->lcp_pair_get ? "found" : "not loaded",
+		   lm->has_linux_nl ? ", with linux-nl" : "");
+  vlib_cli_output (vm, "routes:        %lu ip4, %lu ip6, source %U", lm->n_routes[FIB_PROTOCOL_IP4],
+		   lm->n_routes[FIB_PROTOCOL_IP6], format_fib_source, lm->fib_src);
+  vlib_cli_output (vm,
+		   "               %lu added, %lu deleted, %lu not there, %lu left to VPP, "
+		   "%lu failed",
+		   lm->n_route_adds, lm->n_route_dels, lm->n_route_dels_absent, lm->n_route_skips,
+		   lm->n_route_errors);
+  vlib_cli_output (vm, "nexthops:      %u, %u groups", pool_elts (lm->nexthops),
+		   pool_elts (lm->groups));
+  vlib_cli_output (vm, "ports:         %u, %u tables, %lu moves of an interface",
+		   pool_elts (lm->ports), pool_elts (lm->tables), lm->n_port_binds);
+  vlib_cli_output (vm, "neighbours:    %lu set", lm->n_neighbor_sets);
+  vlib_cli_output (vm, "flushes:       %lu, %lu routes removed%s", lm->n_flushes,
+		   lm->n_flushed_routes, lm->is_flushing ? ", one is at work" : "");
 
   return 0;
 }
 
 VLIB_CLI_COMMAND (show_cradle_command, static) = {
   .path = "show cradle",
-  .short_help = "show cradle",
+  .short_help = "show cradle [nexthops|ports]",
   .function = show_cradle_command_fn,
 };
