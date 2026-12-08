@@ -46,11 +46,13 @@ typedef enum nl_sock_type_t_
 #define NL_SOCK_TYPES_N (NL_SOCK_TYPE_ROUTE + 1)
 
 /* Socket type, message type, type name, function subname */
-#define foreach_sock_type                                                     \
-  _ (NL_SOCK_TYPE_LINK, RTM_GETLINK, "link", link)                            \
-  _ (NL_SOCK_TYPE_ADDR, RTM_GETADDR, "address", link_addr)                    \
-  _ (NL_SOCK_TYPE_NEIGH, RTM_GETNEIGH, "neighbor", neigh)                     \
-  _ (NL_SOCK_TYPE_ROUTE, RTM_GETROUTE, "route", route)
+#define foreach_sock_type_no_route                                                                 \
+  _ (NL_SOCK_TYPE_LINK, RTM_GETLINK, "link", link)                                                 \
+  _ (NL_SOCK_TYPE_ADDR, RTM_GETADDR, "address", link_addr)                                         \
+  _ (NL_SOCK_TYPE_NEIGH, RTM_GETNEIGH, "neighbor", neigh)
+
+#define foreach_sock_type                                                                          \
+  foreach_sock_type_no_route _ (NL_SOCK_TYPE_ROUTE, RTM_GETROUTE, "route", route)
 
 typedef enum nl_event_type_t_
 {
@@ -79,6 +81,12 @@ typedef struct nl_main
   u32 sync_batch_limit;
   u32 sync_batch_delay_ms;
   u32 sync_attempt_delay_ms;
+
+  /* Routes are left to another writer of the FIB ("linux-nl { no-route-sync }"):
+   * route notifications are not asked for and routes are not dumped. Links,
+   * addresses and neighbors are mirrored as ever.
+   */
+  u8 no_route_sync;
 
 } nl_main_t;
 
@@ -185,6 +193,13 @@ static void lcp_nl_open_socket (void);
 static void lcp_nl_close_socket (void);
 static void lcp_nl_open_sync_socket (nl_sock_type_t sock_type);
 static void lcp_nl_close_sync_socket (nl_sock_type_t sock_type);
+
+/* Whether the objects of a socket type are mirrored at all */
+static_always_inline int
+lcp_nl_sock_type_wanted (nl_sock_type_t sock_type)
+{
+  return !(NL_SOCK_TYPE_ROUTE == sock_type && nl_main.no_route_sync);
+}
 
 static void
 nl_route_del (struct rtnl_route *rr, void *arg)
@@ -302,10 +317,12 @@ nl_route_dispatch (struct nl_object *obj, void *arg)
   switch (nl_object_get_msgtype (obj))
     {
     case RTM_NEWROUTE:
-      nl_route_add ((struct rtnl_route *) obj, arg);
+      if (lcp_nl_sock_type_wanted (NL_SOCK_TYPE_ROUTE))
+	nl_route_add ((struct rtnl_route *) obj, arg);
       break;
     case RTM_DELROUTE:
-      nl_route_del ((struct rtnl_route *) obj, arg);
+      if (lcp_nl_sock_type_wanted (NL_SOCK_TYPE_ROUTE))
+	nl_route_del ((struct rtnl_route *) obj, arg);
       break;
     case RTM_NEWNEIGH:
       nl_neigh_add ((struct rtnl_neigh *) obj, arg);
@@ -394,6 +411,9 @@ lcp_nl_route_send_dump_req (nl_sock_type_t sock_type, int msg_type)
   struct rtgenmsg rt_hdr = {
     .rtgen_family = AF_UNSPEC,
   };
+
+  if (!lcp_nl_sock_type_wanted (sock_type))
+    return 0;
 
   err =
     nl_send_simple (sk_route, msg_type, NLM_F_DUMP, &rt_hdr, sizeof (rt_hdr));
@@ -668,7 +688,13 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
   while (!is_done);                                                           \
   nl_##fn##_sync_end ();
 
-	    foreach_sock_type
+	    foreach_sock_type_no_route;
+
+	  /* Nothing was asked for when routes are not mirrored */
+	  if (lcp_nl_sock_type_wanted (NL_SOCK_TYPE_ROUTE))
+	    {
+	      _ (NL_SOCK_TYPE_ROUTE, RTM_GETROUTE, "route", route);
+	    }
 #undef _
 
 	      /* Start processing notifications */
@@ -846,6 +872,8 @@ lcp_itf_pair_config (vlib_main_t *vm, unformat_input_t *input)
 	lcp_nl_set_batch_size (batch_size);
       else if (unformat (input, "nl-batch-delay-ms %u", &batch_delay_ms))
 	lcp_nl_set_batch_delay (batch_delay_ms);
+      else if (unformat (input, "no-route-sync"))
+	nl_main.no_route_sync = 1;
       else
 	return clib_error_return (0, "invalid netlink option: %U",
 				  format_unformat_error, input);
@@ -916,14 +944,21 @@ lcp_nl_open_socket (void)
       close (curr_ns_fd);
     }
 
-  /* Subscribe to all the 'routing' notifications on the route socket */
-  nl_socket_add_memberships (nm->sk_route, RTNLGRP_LINK, RTNLGRP_IPV6_IFADDR,
-			     RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE,
-			     RTNLGRP_IPV6_ROUTE, RTNLGRP_NEIGH, RTNLGRP_NOTIFY,
+  /* Subscribe to all the 'routing' notifications on the route socket. The
+   * route groups are left out when routes are not mirrored, so a full table
+   * in the kernel costs this socket nothing.
+   */
+  nl_socket_add_memberships (nm->sk_route, RTNLGRP_LINK, RTNLGRP_IPV6_IFADDR, RTNLGRP_IPV4_IFADDR,
+			     RTNLGRP_NEIGH, RTNLGRP_NOTIFY, RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_RULE,
+			     0);
+  if (lcp_nl_sock_type_wanted (NL_SOCK_TYPE_ROUTE))
+    nl_socket_add_memberships (nm->sk_route, RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE,
 #ifdef RTNLGRP_MPLS_ROUTE /* not defined on CentOS/RHEL 7 */
-			     RTNLGRP_MPLS_ROUTE,
+			       RTNLGRP_MPLS_ROUTE,
 #endif
-			     RTNLGRP_IPV4_RULE, RTNLGRP_IPV6_RULE, 0);
+			       0);
+  else
+    NL_INFO ("Routes are not mirrored (no-route-sync)");
 
   /* Set socket in nonblocking mode and increase buffer sizes */
   nl_socket_set_nonblocking (nm->sk_route);
@@ -969,6 +1004,9 @@ lcp_nl_open_sync_socket (nl_sock_type_t sock_type)
    * are flow-controlled and the kernel will not overflow the socket by sending
    * these
    */
+
+  if (!lcp_nl_sock_type_wanted (sock_type))
+    return;
 
   nm->sk_route_sync[sock_type] = sk_route = nl_socket_alloc ();
 
