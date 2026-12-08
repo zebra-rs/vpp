@@ -1,0 +1,1 @@
+../../src/plugins/cradle/cradle.rst
