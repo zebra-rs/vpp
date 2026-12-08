@@ -16,10 +16,15 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -42,35 +47,111 @@ namespace
 
 using cradle::v1::Cradle;
 
+/* The largest request, which is a batch of routes: about two million of
+   them. grpc++ takes 4 MB unless it is told. */
+const int kMaxRequestSize = 64 << 20;
+
 /* how long the calls which are in flight get to finish when VPP stops */
 const auto kStopTimeout = std::chrono::seconds (2);
 
 class Server;
 
-/* One unary call which the main thread answers. It lives from the handler
-   of the RPC to OnDone(), also when the client cancels: the request is
-   executed anyway and grpc++ drops the reply. */
-class Call : public grpc::ServerUnaryReactor
+/* The metadata a client says which one it is with, see the sessions of
+   cradle.c. */
+const char kClientInstance[] = "cradle-client-instance";
+
+/* A request which the main thread answers, and the call it belongs to. */
+class Pending
 {
 public:
-  Call (Server *server, cradle_op_t op) : server_ (server)
+  Pending (grpc::CallbackServerContext *ctx, cradle_op_t op)
   {
     memset (&req, 0, sizeof (req));
     req.call = this;
     req.op = op;
+
+    const auto &metadata = ctx->client_metadata ();
+    auto it = metadata.find (kClientInstance);
+    if (it != metadata.end ())
+      {
+	std::string value (it->second.data (), it->second.size ());
+	char *end = nullptr;
+
+	errno = 0;
+	unsigned long long n = strtoull (value.c_str (), &end, 10);
+	if (errno == 0 && end != value.c_str () && *end == 0)
+	  req.client = n;
+      }
+  }
+
+  virtual ~Pending () = default;
+
+  /* The main thread has answered. Called by the control thread. */
+  virtual void Answered () = 0;
+
+  /* VPP is stopping and the request was not executed. */
+  virtual void Refused () = 0;
+
+  cradle_req_t req;
+};
+
+grpc::Status
+Unavailable ()
+{
+  return grpc::Status (grpc::StatusCode::UNAVAILABLE, "VPP is stopping");
+}
+
+/* One unary call. It lives from the handler of the RPC to OnDone(), also
+   when the client cancels: the request is executed anyway and grpc++ drops
+   the reply. */
+class Call : public grpc::ServerUnaryReactor, public Pending
+{
+public:
+  Call (Server *server, grpc::CallbackServerContext *ctx, cradle_op_t op)
+      : Pending (ctx, op), server_ (server)
+  {
   }
 
   /* Copies the reply of the main thread into the message of the RPC. Called
      by the control thread when status is OK. */
-  virtual void FillReply () = 0;
+  virtual void
+  FillReply ()
+  {
+  }
+
+  void
+  Answered () override
+  {
+    if (req.status != CRADLE_STATUS_OK)
+      {
+	Finish (grpc::Status (static_cast<grpc::StatusCode> (req.status), req.error));
+	return;
+      }
+
+    try
+      {
+	FillReply ();
+      }
+    catch (...)
+      {
+	Finish (grpc::Status (grpc::StatusCode::INTERNAL, "cannot build the reply"));
+	return;
+      }
+
+    Finish (grpc::Status::OK);
+  }
+
+  void
+  Refused () override
+  {
+    Finish (Unavailable ());
+  }
 
   void OnDone () override;
   void
   OnCancel () override
   {
   }
-
-  cradle_req_t req;
 
 private:
   Server *server_;
@@ -79,8 +160,8 @@ private:
 class GetStatsCall final : public Call
 {
 public:
-  GetStatsCall (Server *server, cradle::v1::StatsReply *reply)
-      : Call (server, CRADLE_OP_GET_STATS), reply_ (reply)
+  GetStatsCall (Server *server, grpc::CallbackServerContext *ctx, cradle::v1::StatsReply *reply)
+      : Call (server, ctx, CRADLE_OP_GET_STATS), reply_ (reply)
   {
   }
 
@@ -100,6 +181,77 @@ private:
   cradle::v1::StatsReply *reply_;
 };
 
+class GetFibSummaryCall final : public Call
+{
+public:
+  GetFibSummaryCall (Server *server, grpc::CallbackServerContext *ctx,
+		     cradle::v1::FibSummary *reply)
+      : Call (server, ctx, CRADLE_OP_GET_FIB_SUMMARY), reply_ (reply)
+  {
+  }
+
+  void
+  FillReply () override
+  {
+    /* the FIB is VPP's own, not one of the two the contract names */
+    reply_->set_fib4_mode ("vpp");
+    reply_->set_routes4 (req.get_fib_summary.routes4);
+  }
+
+private:
+  cradle::v1::FibSummary *reply_;
+};
+
+/* The calls whose requests point at what the call holds. */
+class GroupCall final : public Call
+{
+public:
+  using Call::Call;
+  std::vector<uint32_t> members;
+};
+
+class RouteBatchCall final : public Call
+{
+public:
+  using Call::Call;
+  std::vector<cradle_route_t> routes;
+};
+
+/* Dump. The main thread fills in one part of the table at a time; the part
+   is written entry by entry by the threads of grpc++, and then the request
+   goes back to the main thread for the next one. So a table of any size
+   costs the main thread one slice at a time, and memory for one part. */
+class DumpCall final : public grpc::ServerWriteReactor<cradle::v1::DumpEntry>, public Pending
+{
+public:
+  DumpCall (Server *server, grpc::CallbackServerContext *ctx)
+      : Pending (ctx, CRADLE_OP_DUMP), server_ (server)
+  {
+  }
+
+  void Answered () override;
+
+  void
+  Refused () override
+  {
+    Finish (Unavailable ());
+  }
+
+  void OnWriteDone (bool ok) override;
+  void OnDone () override;
+  void
+  OnCancel () override
+  {
+  }
+
+private:
+  void WriteNext ();
+
+  Server *server_;
+  uint32_t next_ = 0; /* the entry of the part which is written next */
+  cradle::v1::DumpEntry entry_;
+};
+
 /* The RPCs which are not overridden here answer UNIMPLEMENTED, that is what
    the generated base class does. */
 class Service final : public Cradle::CallbackService
@@ -107,11 +259,34 @@ class Service final : public Cradle::CallbackService
 public:
   explicit Service (Server *server) : server_ (server) {}
 
-  grpc::ServerUnaryReactor *GetStats (grpc::CallbackServerContext *,
-				      const cradle::v1::StatsRequest *,
-				      cradle::v1::StatsReply *reply) override;
+  using Ctx = grpc::CallbackServerContext;
+  using Unary = grpc::ServerUnaryReactor;
+  using Empty = cradle::v1::Empty;
+
+  Unary *GetStats (Ctx *, const cradle::v1::StatsRequest *, cradle::v1::StatsReply *) override;
+  Unary *GetFibSummary (Ctx *, const cradle::v1::FibSummaryRequest *,
+			cradle::v1::FibSummary *) override;
+  Unary *SetPort (Ctx *, const cradle::v1::Port *, Empty *) override;
+  Unary *DelPort (Ctx *, const cradle::v1::PortDel *, Empty *) override;
+  Unary *SetNexthop (Ctx *, const cradle::v1::Nexthop *, Empty *) override;
+  Unary *SetNexthopGroup (Ctx *, const cradle::v1::NexthopGroup *, Empty *) override;
+  Unary *AddRoute4 (Ctx *, const cradle::v1::Route4 *, Empty *) override;
+  Unary *AddRoute4Batch (Ctx *, const cradle::v1::Route4Batch *, Empty *) override;
+  Unary *DelRoute4 (Ctx *, const cradle::v1::Route4Del *, Empty *) override;
+  Unary *AddRoute6 (Ctx *, const cradle::v1::Route6 *, Empty *) override;
+  Unary *DelRoute6 (Ctx *, const cradle::v1::Route6Del *, Empty *) override;
+  Unary *SetNeighbor4 (Ctx *, const cradle::v1::Neighbor4 *, Empty *) override;
+  Unary *SetNeighbor6 (Ctx *, const cradle::v1::Neighbor6 *, Empty *) override;
+  grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
+							 const cradle::v1::DumpRequest *) override;
 
 private:
+  /* Answers a call whose arguments cannot be read, without the main
+     thread. */
+  Unary *Reject (Ctx *ctx, const std::string &what);
+
+  template <typename Neighbor> Unary *SetNeighbor (Ctx *ctx, const Neighbor *request, bool is_ip6);
+
   Server *server_;
 };
 
@@ -119,7 +294,8 @@ class Server
 {
 public:
   Server (cradle_bridge_t *bridge, const cradle_server_config_t *c)
-      : bridge_ (bridge), path_ (c->socket_path), mode_ (c->socket_mode)
+      : bridge_ (bridge), path_ (c->socket_path), mode_ (c->socket_mode),
+	cpus_ (c->cpus, c->cpus + c->n_cpus)
   {
   }
 
@@ -138,8 +314,8 @@ public:
   }
 
   /* Called by the handler of an RPC, on a thread of grpc++. */
-  grpc::ServerUnaryReactor *
-  Submit (Call *c)
+  void
+  Submit (Pending *p)
   {
     in_flight_.fetch_add (1);
 
@@ -148,15 +324,13 @@ public:
     if (accepting_.load ())
       {
 	cradle_counter_inc (&bridge_->n_calls);
-	cradle_queue_push (&bridge_->requests, &c->req);
+	cradle_queue_push (&bridge_->requests, &p->req);
       }
     else
       {
 	cradle_counter_inc (&bridge_->n_refused);
-	c->Finish (Unavailable ());
+	p->Refused ();
       }
-
-    return c;
   }
 
   void
@@ -165,13 +339,45 @@ public:
     in_flight_.fetch_sub (1);
   }
 
-private:
-  static grpc::Status
-  Unavailable ()
+  void
+  Invalid ()
   {
-    return grpc::Status (grpc::StatusCode::UNAVAILABLE, "VPP is stopping");
+    cradle_counter_inc (&bridge_->n_invalid);
   }
 
+  /* A dump whose part is being written is in neither queue, it belongs to
+     the threads of grpc++ until it goes back to the main thread or ends.
+     Stop() must not wait for it, it ends when the server shuts down; and it
+     must not be queued once Stop() no longer takes from requests. */
+  void
+  WriterBegin ()
+  {
+    writing_.fetch_add (1);
+  }
+
+  void
+  WriterEnd ()
+  {
+    std::lock_guard<std::mutex> guard (stop_lock_);
+
+    writing_.fetch_sub (1);
+  }
+
+  /* false if VPP is stopping: the request is not queued */
+  bool
+  WriterResubmit (Pending *p)
+  {
+    std::lock_guard<std::mutex> guard (stop_lock_);
+
+    writing_.fetch_sub (1);
+    if (!accepting_.load ())
+      return false;
+
+    cradle_queue_push (&bridge_->requests, &p->req);
+    return true;
+  }
+
+private:
   static void *
   ThreadMain (void *arg)
   {
@@ -196,9 +402,12 @@ private:
   std::string path_;
   mode_t mode_;
   pthread_t thread_{};
+  std::vector<uint32_t> cpus_;
   std::atomic<bool> stop_{ false };
   std::atomic<bool> accepting_{ true };
   std::atomic<long> in_flight_{ 0 };
+  std::atomic<long> writing_{ 0 };
+  std::mutex stop_lock_; /* accepting_ against the dumps which are written */
   std::unique_ptr<Service> service_;
   std::unique_ptr<grpc::Server> server_;
 };
@@ -213,11 +422,438 @@ Call::OnDone ()
   server->Done ();
 }
 
-grpc::ServerUnaryReactor *
-Service::GetStats (grpc::CallbackServerContext *, const cradle::v1::StatsRequest *,
-		   cradle::v1::StatsReply *reply)
+/*
+ * The arguments of the contract are strings. They are read here, so that
+ * the main thread gets binary and never fails on a string.
+ */
+
+bool
+ParseAddr (const std::string &s, bool is_ip6, cradle_ip_t *ip)
 {
-  return server_->Submit (new GetStatsCall (server_, reply));
+  memset (ip, 0, sizeof (*ip));
+  ip->is_ip6 = is_ip6;
+  return inet_pton (is_ip6 ? AF_INET6 : AF_INET, s.c_str (), ip->addr) == 1;
+}
+
+/* "address/length", the bits beyond the length are cleared */
+bool
+ParsePrefix (const std::string &s, bool is_ip6, cradle_ip_t *ip)
+{
+  size_t slash = s.rfind ('/');
+  unsigned len = 0;
+
+  if (slash == std::string::npos || slash + 1 == s.size () || s.size () - slash > 4)
+    return false;
+
+  for (size_t i = slash + 1; i < s.size (); i++)
+    {
+      if (s[i] < '0' || s[i] > '9')
+	return false;
+      len = 10 * len + (s[i] - '0');
+    }
+
+  if (len > (is_ip6 ? 128u : 32u) || !ParseAddr (s.substr (0, slash), is_ip6, ip))
+    return false;
+
+  ip->len = len;
+  for (unsigned i = 0; i < sizeof (ip->addr); i++)
+    {
+      if (8 * i >= len)
+	ip->addr[i] = 0;
+      else if (len - 8 * i < 8)
+	ip->addr[i] &= 0xff << (8 - (len - 8 * i));
+    }
+
+  return true;
+}
+
+bool
+ParseMac (const std::string &s, uint8_t *mac)
+{
+  unsigned b[6];
+  char rest;
+
+  if (sscanf (s.c_str (), "%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
+	      &rest) != 6)
+    return false;
+
+  for (int i = 0; i < 6; i++)
+    mac[i] = b[i];
+  return true;
+}
+
+/* false if the name is longer than a name of Linux can be */
+bool
+CopyName (const std::string &s, char *name)
+{
+  if (s.size () >= CRADLE_IFNAME_LEN || s.find ('\0') != std::string::npos)
+    return false;
+
+  memcpy (name, s.c_str (), s.size () + 1);
+  return true;
+}
+
+std::string
+FormatAddr (const cradle_ip_t &ip)
+{
+  char buf[INET6_ADDRSTRLEN] = "";
+
+  inet_ntop (ip.is_ip6 ? AF_INET6 : AF_INET, ip.addr, buf, sizeof (buf));
+  return buf;
+}
+
+grpc::ServerUnaryReactor *
+Service::Reject (Ctx *ctx, const std::string &what)
+{
+  grpc::ServerUnaryReactor *reactor = ctx->DefaultReactor ();
+
+  server_->Invalid ();
+  reactor->Finish (grpc::Status (grpc::StatusCode::INVALID_ARGUMENT, what));
+  return reactor;
+}
+
+grpc::ServerUnaryReactor *
+Service::GetStats (Ctx *ctx, const cradle::v1::StatsRequest *, cradle::v1::StatsReply *reply)
+{
+  Call *c = new GetStatsCall (server_, ctx, reply);
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::GetFibSummary (Ctx *ctx, const cradle::v1::FibSummaryRequest *,
+			cradle::v1::FibSummary *reply)
+{
+  Call *c = new GetFibSummaryCall (server_, ctx, reply);
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::SetPort (Ctx *ctx, const cradle::v1::Port *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_PORT));
+
+  if (!CopyName (request->name (), c->req.set_port.name))
+    return Reject (ctx, "port '" + request->name () + "': not the name of an interface");
+
+  c->req.set_port.l3 = request->l3 ();
+  c->req.set_port.vlan = request->vlan ();
+  c->req.set_port.vrf_id = request->vrf_id ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelPort (Ctx *ctx, const cradle::v1::PortDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_PORT));
+
+  if (!CopyName (request->name (), c->req.del_port.name))
+    return Reject (ctx, "port '" + request->name () + "': not the name of an interface");
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetNexthop (Ctx *ctx, const cradle::v1::Nexthop *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_NEXTHOP));
+  auto &nh = c->req.set_nexthop;
+  std::string id = "nexthop " + std::to_string (request->id ());
+
+  nh.id = request->id ();
+  nh.is_ip6 = request->v6 ();
+  nh.oif_index = request->oif_index ();
+  nh.backup_id = request->backup_id ();
+
+  if (!request->gateway ().empty ())
+    {
+      if (!ParseAddr (request->gateway (), nh.is_ip6, &nh.gateway))
+	return Reject (ctx, id + ": gateway '" + request->gateway () + "' is not an IPv" +
+			      (nh.is_ip6 ? "6" : "4") + " address");
+      nh.has_gateway = 1;
+    }
+
+  if (!CopyName (request->oif (), nh.oif))
+    return Reject (ctx, id + ": oif '" + request->oif () + "' is not the name of an interface");
+
+  if (request->labels_size ())
+    nh.encap |= CRADLE_NH_ENCAP_MPLS;
+  if (request->segs_size ())
+    nh.encap |= CRADLE_NH_ENCAP_SRV6;
+  if (!request->gtp_dst ().empty ())
+    nh.encap |= CRADLE_NH_ENCAP_GTP;
+  if (!request->vxlan_vtep ().empty ())
+    nh.encap |= CRADLE_NH_ENCAP_VXLAN;
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetNexthopGroup (Ctx *ctx, const cradle::v1::NexthopGroup *request, Empty *)
+{
+  GroupCall *c = new GroupCall (server_, ctx, CRADLE_OP_SET_NEXTHOP_GROUP);
+
+  c->members.assign (request->members ().begin (), request->members ().end ());
+  c->req.set_nexthop_group.id = request->id ();
+  c->req.set_nexthop_group.members = c->members.data ();
+  c->req.set_nexthop_group.n_members = c->members.size ();
+
+  server_->Submit (c);
+  return c;
+}
+
+template <typename Route>
+bool
+ReadRoute (const Route &request, bool is_ip6, cradle_route_t *route)
+{
+  if (!ParsePrefix (request.prefix (), is_ip6, &route->prefix))
+    return false;
+
+  route->nexthop_id = request.nexthop_id ();
+  route->flags = request.flags ();
+  route->table_id = request.vrf_table_id ();
+  return true;
+}
+
+std::string
+BadPrefix (const std::string &prefix, bool is_ip6)
+{
+  return "'" + prefix + "' is not an IPv" + (is_ip6 ? "6" : "4") + " prefix";
+}
+
+grpc::ServerUnaryReactor *
+Service::AddRoute4 (Ctx *ctx, const cradle::v1::Route4 *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_ROUTE));
+
+  if (!ReadRoute (*request, false, &c->req.add_route))
+    return Reject (ctx, BadPrefix (request->prefix (), false));
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::AddRoute6 (Ctx *ctx, const cradle::v1::Route6 *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_ROUTE));
+
+  if (!ReadRoute (*request, true, &c->req.add_route))
+    return Reject (ctx, BadPrefix (request->prefix (), true));
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+/* A batch with a prefix which cannot be read is refused as a whole: nothing
+   of it has reached the main thread. */
+grpc::ServerUnaryReactor *
+Service::AddRoute4Batch (Ctx *ctx, const cradle::v1::Route4Batch *request, Empty *)
+{
+  std::unique_ptr<RouteBatchCall> c (new RouteBatchCall (server_, ctx, CRADLE_OP_ADD_ROUTE_BATCH));
+
+  c->routes.resize (request->routes_size ());
+  for (int i = 0; i < request->routes_size (); i++)
+    if (!ReadRoute (request->routes (i), false, &c->routes[i]))
+      return Reject (ctx, BadPrefix (request->routes (i).prefix (), false));
+
+  c->req.add_route_batch.routes = c->routes.data ();
+  c->req.add_route_batch.n_routes = c->routes.size ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelRoute4 (Ctx *ctx, const cradle::v1::Route4Del *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_ROUTE));
+
+  if (!ParsePrefix (request->prefix (), false, &c->req.del_route.prefix))
+    return Reject (ctx, BadPrefix (request->prefix (), false));
+  c->req.del_route.table_id = request->vrf_table_id ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelRoute6 (Ctx *ctx, const cradle::v1::Route6Del *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_ROUTE));
+
+  if (!ParsePrefix (request->prefix (), true, &c->req.del_route.prefix))
+    return Reject (ctx, BadPrefix (request->prefix (), true));
+  c->req.del_route.table_id = request->vrf_table_id ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+template <typename Neighbor>
+grpc::ServerUnaryReactor *
+Service::SetNeighbor (Ctx *ctx, const Neighbor *request, bool is_ip6)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_NEIGHBOR));
+  auto &n = c->req.set_neighbor;
+
+  if (!ParseAddr (request->ip (), is_ip6, &n.ip))
+    return Reject (ctx, "neighbor '" + request->ip () + "' is not an IPv" + (is_ip6 ? "6" : "4") +
+			  " address");
+  if (!ParseMac (request->mac (), n.mac))
+    return Reject (ctx, "neighbor " + request->ip () + ": '" + request->mac () +
+			  "' is not a MAC address");
+  if (!CopyName (request->oif (), n.oif))
+    return Reject (ctx, "neighbor " + request->ip () + ": oif '" + request->oif () +
+			  "' is not the name of an interface");
+  n.oif_index = request->oif_index ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetNeighbor4 (Ctx *ctx, const cradle::v1::Neighbor4 *request, Empty *)
+{
+  return SetNeighbor (ctx, request, false);
+}
+
+grpc::ServerUnaryReactor *
+Service::SetNeighbor6 (Ctx *ctx, const cradle::v1::Neighbor6 *request, Empty *)
+{
+  return SetNeighbor (ctx, request, true);
+}
+
+grpc::ServerWriteReactor<cradle::v1::DumpEntry> *
+Service::Dump (Ctx *ctx, const cradle::v1::DumpRequest *request)
+{
+  DumpCall *c = new DumpCall (server_, ctx);
+
+  c->req.dump.table = request->table ();
+  c->req.dump.table_id = request->vrf ();
+  c->req.dump.resolve = request->resolve ();
+
+  server_->Submit (c);
+  return c;
+}
+
+static void
+FillNexthop (const cradle_dump_entry_t &e, cradle::v1::NexthopInfo *n)
+{
+  n->set_id (e.id);
+  if (e.has_gateway)
+    n->set_gateway (FormatAddr (e.gateway));
+  n->set_oif (e.oif);
+  n->set_flags (e.nh_flags);
+}
+
+static void
+FillDumpEntry (const cradle_dump_entry_t &e, cradle::v1::DumpEntry *entry)
+{
+  entry->Clear ();
+
+  if (e.is_route)
+    {
+      cradle::v1::FibDumpEntry *f = entry->mutable_fib ();
+
+      f->set_prefix (FormatAddr (e.prefix) + "/" + std::to_string (e.prefix.len));
+      f->set_vrf (e.table_id);
+      f->set_nexthop_id (e.id);
+      f->set_flags (e.flags);
+      if (e.has_nexthop)
+	FillNexthop (e, f->mutable_nh ());
+      return;
+    }
+
+  cradle::v1::NexthopDumpEntry *n = entry->mutable_nexthop ();
+
+  n->set_id (e.id);
+  if (e.has_gateway)
+    n->set_gateway (FormatAddr (e.gateway));
+  n->set_oif (e.oif);
+  n->set_flags (e.nh_flags);
+  n->set_backup_id (e.backup_id);
+  for (uint32_t i = 0; i < e.n_members; i++)
+    n->add_group (e.members[i]);
+}
+
+/* Nothing of the call may be touched after Finish(): OnDone() deletes it, on
+   another thread. */
+void
+DumpCall::Answered ()
+{
+  if (req.status != CRADLE_STATUS_OK)
+    {
+      Finish (grpc::Status (static_cast<grpc::StatusCode> (req.status), req.error));
+      return;
+    }
+
+  next_ = 0;
+  server_->WriterBegin ();
+  WriteNext ();
+}
+
+void
+DumpCall::WriteNext ()
+{
+  if (next_ < req.dump.n_entries)
+    {
+      try
+	{
+	  FillDumpEntry (req.dump.entries[next_++], &entry_);
+	}
+      catch (...)
+	{
+	  server_->WriterEnd ();
+	  Finish (grpc::Status (grpc::StatusCode::INTERNAL, "cannot build the reply"));
+	  return;
+	}
+
+      StartWrite (&entry_);
+      return;
+    }
+
+  if (req.dump.is_last)
+    {
+      server_->WriterEnd ();
+      Finish (grpc::Status::OK);
+      return;
+    }
+
+  /* the cursor stays, the main thread goes on from it */
+  cradle_req_free_reply (&req);
+  if (!server_->WriterResubmit (this))
+    Finish (Unavailable ());
+}
+
+void
+DumpCall::OnWriteDone (bool ok)
+{
+  if (!ok)
+    {
+      server_->WriterEnd ();
+      Finish (grpc::Status (grpc::StatusCode::CANCELLED, "the entries were not read"));
+      return;
+    }
+
+  WriteNext ();
+}
+
+void
+DumpCall::OnDone ()
+{
+  Server *server = server_;
+
+  cradle_req_free_reply (&req);
+  delete this;
+  server->Done ();
 }
 
 /* Gives the replies of the main thread to grpc++. A call may be deleted by
@@ -227,27 +863,8 @@ Server::Complete (cradle_req_t *list)
 {
   for (cradle_req_t *r = list, *next; r; r = next)
     {
-      Call *c = static_cast<Call *> (r->call);
-
       next = r->next;
-
-      if (r->status != CRADLE_STATUS_OK)
-	{
-	  c->Finish (grpc::Status (static_cast<grpc::StatusCode> (r->status), r->error));
-	  continue;
-	}
-
-      try
-	{
-	  c->FillReply ();
-	}
-      catch (...)
-	{
-	  c->Finish (grpc::Status (grpc::StatusCode::INTERNAL, "cannot build the reply"));
-	  continue;
-	}
-
-      c->Finish (grpc::Status::OK);
+      static_cast<Pending *> (r->call)->Answered ();
     }
 }
 
@@ -258,7 +875,7 @@ Server::Refuse (cradle_req_t *list)
     {
       next = r->next;
       cradle_counter_inc (&bridge_->n_refused);
-      static_cast<Call *> (r->call)->Finish (Unavailable ());
+      static_cast<Pending *> (r->call)->Refused ();
     }
 }
 
@@ -318,6 +935,7 @@ Server::Listen (std::string *error)
 
   grpc::ServerBuilder builder;
   builder.AddListeningPort ("unix:" + tmp, grpc::InsecureServerCredentials (), &port);
+  builder.SetMaxReceiveMessageSize (kMaxRequestSize);
   builder.RegisterService (service_.get ());
   server_ = builder.BuildAndStart ();
 
@@ -349,16 +967,26 @@ Server::Stop ()
 
   /* The main thread no longer takes from requests. Every call is in one of
      the queues, or about to be pushed by a thread of grpc++, until it is
-     finished here. */
-  accepting_.store (false);
+     finished here. The exception is a dump whose part is being written: it
+     is not queued again once accepting_ is clear, and it is cancelled when
+     the server shuts down. */
+  {
+    std::lock_guard<std::mutex> guard (stop_lock_);
+
+    accepting_.store (false);
+  }
 
   while (true)
     {
       Refuse (cradle_queue_take (&bridge_->requests));
       Complete (cradle_queue_take (&bridge_->replies));
 
-      if (in_flight_.load () == 0)
-	break;
+      {
+	std::lock_guard<std::mutex> guard (stop_lock_);
+
+	if (in_flight_.load () == writing_.load ())
+	  break;
+      }
 
       if (std::chrono::steady_clock::now () > deadline)
 	{
@@ -396,6 +1024,19 @@ Server::Run ()
   bool ok = false;
 
   pthread_setname_np (pthread_self (), "cradle-ctl");
+
+  /* Before the server is made: the threads of grpc++ are created from this
+     one and get its CPUs. */
+  if (!cpus_.empty ())
+    {
+      cpu_set_t cpus;
+
+      CPU_ZERO (&cpus);
+      for (uint32_t cpu : cpus_)
+	if (cpu < CPU_SETSIZE)
+	  CPU_SET (cpu, &cpus);
+      bridge_->affinity_errno = pthread_setaffinity_np (pthread_self (), sizeof (cpus), &cpus);
+    }
 
   /* The handlers of VPP for signals belong to its own threads. A fault of
      this side is still reported by them. */

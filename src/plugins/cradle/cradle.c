@@ -13,6 +13,7 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/l3.h>
 #include <vlib/file.h>
 #include <vlib/unix/unix.h>
 #include <vnet/plugin/plugin.h>
@@ -66,6 +67,26 @@ format_cradle_op (u8 *s, va_list *args)
     {
     case CRADLE_OP_GET_STATS:
       return format (s, "GetStats");
+    case CRADLE_OP_SET_PORT:
+      return format (s, "SetPort");
+    case CRADLE_OP_DEL_PORT:
+      return format (s, "DelPort");
+    case CRADLE_OP_SET_NEXTHOP:
+      return format (s, "SetNexthop");
+    case CRADLE_OP_SET_NEXTHOP_GROUP:
+      return format (s, "SetNexthopGroup");
+    case CRADLE_OP_ADD_ROUTE:
+      return format (s, "AddRoute");
+    case CRADLE_OP_ADD_ROUTE_BATCH:
+      return format (s, "AddRouteBatch");
+    case CRADLE_OP_DEL_ROUTE:
+      return format (s, "DelRoute");
+    case CRADLE_OP_SET_NEIGHBOR:
+      return format (s, "SetNeighbor");
+    case CRADLE_OP_GET_FIB_SUMMARY:
+      return format (s, "GetFibSummary");
+    case CRADLE_OP_DUMP:
+      return format (s, "Dump");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -92,11 +113,10 @@ cradle_set_socket_name (const char *name)
   return 0;
 }
 
-/* GetStats: the counters of the plugin itself. It is the call which a
-   client probes the server with, and there is no forwarding state yet.
-   engine_start_time is not a counter: it differs after each start of VPP, so
-   a client which probes sees that VPP restarted and has to be programmed
-   again. */
+/* GetStats: the counters of the plugin, and how much it holds. It is the
+   call which a client probes the server with. engine_start_time is not a
+   counter: it differs after each start of VPP, so a client which probes sees
+   that VPP restarted and has to be programmed again. */
 static void
 cradle_get_stats (vlib_main_t *vm, cradle_req_t *r)
 {
@@ -111,9 +131,12 @@ cradle_get_stats (vlib_main_t *vm, cradle_req_t *r)
     { "rpc_ok", cm->n_ok },
     { "rpc_failed", cm->n_failed },
     { "rpc_refused", cradle_counter_get (&cm->bridge.n_refused) },
+    { "rpc_invalid", cradle_counter_get (&cm->bridge.n_invalid) },
     { "main_wakeups", cm->n_wakeups },
     { "main_slices", cm->n_slices },
     { "main_max_pending", cm->max_pending },
+    { "main_max_slice_us", (u64) (cm->max_slice_time * 1e6) },
+    { "client_sessions", cm->n_sessions },
   };
 
   for (int i = 0; i < ARRAY_LEN (stats); i++)
@@ -122,22 +145,62 @@ cradle_get_stats (vlib_main_t *vm, cradle_req_t *r)
 	cradle_req_fail (r, CRADLE_STATUS_RESOURCE_EXHAUSTED, "out of memory");
 	return;
       }
+
+  if (cradle_l3_add_stats (r) < 0)
+    cradle_req_fail (r, CRADLE_STATUS_RESOURCE_EXHAUSTED, "out of memory");
 }
 
-static void
-cradle_execute (vlib_main_t *vm, cradle_req_t *r)
+/* Executes a call, or the next part of one which is too long for a slice.
+   1 if the call is finished. */
+static int
+cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
 {
   cradle_main_t *cm = &cradle_main;
+  int is_start = r->op != CRADLE_OP_ADD_ROUTE_BATCH || r->add_route_batch.n_done == 0;
 
-  r->status = CRADLE_STATUS_OK;
-  cm->n_requests++;
-  if (r->op < CRADLE_N_OPS)
-    cm->n_per_op[r->op]++;
+  if (is_start)
+    {
+      r->status = CRADLE_STATUS_OK;
+      cm->n_requests++;
+      if (r->op < CRADLE_N_OPS)
+	cm->n_per_op[r->op]++;
+    }
 
   switch (r->op)
     {
     case CRADLE_OP_GET_STATS:
       cradle_get_stats (vm, r);
+      break;
+    case CRADLE_OP_SET_PORT:
+      cradle_l3_set_port (vm, r);
+      break;
+    case CRADLE_OP_DEL_PORT:
+      cradle_l3_del_port (vm, r);
+      break;
+    case CRADLE_OP_SET_NEXTHOP:
+      cradle_l3_set_nexthop (vm, r);
+      break;
+    case CRADLE_OP_SET_NEXTHOP_GROUP:
+      cradle_l3_set_nexthop_group (vm, r);
+      break;
+    case CRADLE_OP_ADD_ROUTE:
+      cradle_l3_add_route (vm, r);
+      break;
+    case CRADLE_OP_ADD_ROUTE_BATCH:
+      if (!cradle_l3_add_route_batch (vm, r, deadline))
+	return 0;
+      break;
+    case CRADLE_OP_DEL_ROUTE:
+      cradle_l3_del_route (vm, r);
+      break;
+    case CRADLE_OP_SET_NEIGHBOR:
+      cradle_l3_set_neighbor (vm, r);
+      break;
+    case CRADLE_OP_GET_FIB_SUMMARY:
+      cradle_l3_get_fib_summary (vm, r);
+      break;
+    case CRADLE_OP_DUMP:
+      cradle_l3_dump (vm, r);
       break;
     default:
       cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "not implemented by VPP");
@@ -148,6 +211,43 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r)
     cm->n_ok++;
   else
     cm->n_failed++;
+
+  return 1;
+}
+
+/*
+ * Sessions
+ *
+ * What the plugin holds was built by one client. A client says which one it
+ * is with each call: the metadata cradle-client-instance, a number which
+ * differs each time the client starts. When a call comes from another client
+ * than the one before, the control plane has restarted and knows nothing of
+ * what the plugin holds, so all of it is removed before the call is
+ * executed, and the client programs the plugin from nothing. That is what
+ * happens to an engine which the control plane starts itself.
+ *
+ * A call without the number belongs to the session there is: a tool, or a
+ * client which does not know of this.
+ *
+ * 1 if a flush was started for the call.
+ */
+static int
+cradle_session_check (cradle_main_t *cm, cradle_req_t *r)
+{
+  if (r->client == 0 || r->client == cm->client)
+    return 0;
+
+  log_notice ("a new client, instance %lu%s", r->client,
+	      cradle_l3_is_empty () ? "" : ": what the last one programmed is removed");
+
+  cm->client = r->client;
+  cm->n_sessions++;
+
+  if (cradle_l3_is_empty ())
+    return 0;
+
+  cradle_l3_flush_start ();
+  return 1;
 }
 
 /* Moves what the gRPC side queued to the end of pending. */
@@ -190,34 +290,57 @@ cradle_pending_pop (cradle_main_t *cm)
 }
 
 /* Executes calls until the slice is used up, and gives them back to the
-   gRPC side with one wake. */
+   gRPC side with one wake. A flush comes before any call, and a call which
+   is not finished stays the first one. */
 static void
 cradle_slice (vlib_main_t *vm, cradle_main_t *cm)
 {
   cradle_req_t *r, *newest = 0, *oldest = 0;
   f64 start = vlib_time_now (vm), t = 0;
-  u32 n = 0;
+  f64 deadline = start + CRADLE_SLICE_TIME;
+  u32 n = 0, worked = 0;
 
-  while ((r = cradle_pending_pop (cm)))
+  while (1)
     {
-      cradle_execute (vm, r);
+      if (cradle_l3_main.is_flushing)
+	{
+	  worked = 1;
+	  if (!cradle_l3_flush_step (vm, deadline))
+	    break;
+	  log_notice ("removed %lu routes of the last client",
+		      cradle_l3_main.n_flushed_routes - cm->n_flushed_logged);
+	  cm->n_flushed_logged = cradle_l3_main.n_flushed_routes;
+	}
 
+      if ((r = cm->pending) == 0)
+	break;
+
+      if (cradle_session_check (cm, r))
+	continue;
+
+      worked = 1;
+      if (!cradle_execute (vm, r, deadline))
+	break;
+
+      cradle_pending_pop (cm);
       r->next = newest;
       newest = r;
       if (oldest == 0)
 	oldest = r;
 
-      t = vlib_time_now (vm) - start;
-      if (++n >= CRADLE_SLICE_N_CALLS || t > CRADLE_SLICE_TIME)
+      if (++n >= CRADLE_SLICE_N_CALLS || vlib_time_now (vm) > deadline)
 	break;
     }
 
-  if (n == 0)
+  if (!worked)
     return;
 
-  cradle_queue_push_list (&cm->bridge.replies, newest, oldest);
+  t = vlib_time_now (vm) - start;
   cm->n_slices++;
   cm->max_slice_time = clib_max (cm->max_slice_time, t);
+
+  if (newest)
+    cradle_queue_push_list (&cm->bridge.replies, newest, oldest);
 }
 
 /* The control thread reports the outcome of the start through the bridge,
@@ -231,6 +354,10 @@ cradle_log_server_state (cradle_main_t *cm)
     return;
 
   cm->logged_state = state;
+
+  if (state != CRADLE_SERVER_STARTING && cm->bridge.affinity_errno)
+    log_warn ("the threads of the server stay on the CPU of the main thread: %s",
+	      strerror (cm->bridge.affinity_errno));
 
   if (state == CRADLE_SERVER_LISTENING)
     log_notice ("listening on %s", cm->socket_name);
@@ -247,6 +374,58 @@ cradle_wake_read_ready (clib_file_t *uf)
   cm->n_wakeups++;
   vlib_process_signal_event (vlib_get_main (), cm->process_node_index, 0, 0);
   return 0;
+}
+
+/* While an input node polls, VPP looks at its files once in 1024 turns of
+   the main loop, and a call waits that long for the fd of the queue to be
+   seen: 44 us where a turn takes 43 ns, and more the more the loop does.
+   This node looks at the queue in every turn instead, at the price of one
+   load. The fd is still what wakes a main thread which sleeps. */
+VLIB_NODE_FN (cradle_wake_node)
+(vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
+{
+  cradle_main_t *cm = &cradle_main;
+
+  if (PREDICT_TRUE (!cradle_queue_is_pending (&cm->bridge.requests)) || cm->is_signaled)
+    return 0;
+
+  /* only the main thread has the node enabled */
+  if (PREDICT_FALSE (vm->thread_index != 0))
+    return 0;
+
+  cm->is_signaled = 1;
+  vlib_process_signal_event (vm, cm->process_node_index, 0, 0);
+  return 0;
+}
+
+VLIB_REGISTER_NODE (cradle_wake_node) = {
+  .name = "cradle-wake",
+  .type = VLIB_NODE_TYPE_PRE_INPUT,
+  .state = VLIB_NODE_STATE_DISABLED,
+};
+
+/* The CPUs of the threads of the gRPC side. A new thread gets the CPUs of
+   the thread which makes it, and VPP pins its main thread to one. Left there
+   the threads of grpc++ share that CPU with a main loop which polls and does
+   not sleep, and a call waits until the scheduler takes the CPU from it:
+   milliseconds, for one call in twelve when it was measured. They get the
+   CPUs VPP was started on less those its own threads are pinned to. If none
+   is left they stay where they are. */
+static void
+cradle_set_cpus (cradle_main_t *cm)
+{
+  vlib_thread_main_t *tm = vlib_get_thread_main ();
+  vlib_worker_thread_t *w;
+  uword cpu;
+
+  cm->cpu_bitmap = clib_bitmap_dup (tm->cpu_core_bitmap);
+
+  vec_foreach (w, vlib_worker_threads)
+    if (w->cpu_id >= 0 && clib_bitmap_get (cm->cpu_bitmap, w->cpu_id))
+      cm->cpu_bitmap = clib_bitmap_set (cm->cpu_bitmap, w->cpu_id, 0);
+
+  clib_bitmap_foreach (cpu, cm->cpu_bitmap)
+    vec_add1 (cm->cpus, cpu);
 }
 
 static void
@@ -272,6 +451,7 @@ cradle_start (vlib_main_t *vm)
     }
 
   cm->start_time = unix_time_now_nsec ();
+  cradle_l3_start (vm);
 
   if ((rv = cradle_bridge_init (&cm->bridge)) < 0)
     {
@@ -287,6 +467,9 @@ cradle_start (vlib_main_t *vm)
 			       .dont_close = 1,
 			     });
 
+  cradle_set_cpus (cm);
+  sc.cpus = cm->cpus;
+  sc.n_cpus = vec_len (cm->cpus);
   sc.socket_path = (char *) cm->socket_name;
   if ((rv = cradle_server_start (&cm->bridge, &sc)) < 0)
     {
@@ -296,6 +479,37 @@ cradle_start (vlib_main_t *vm)
 
   cm->logged_state = CRADLE_SERVER_STARTING;
   cm->is_started = 1;
+  vlib_node_set_state (vm, cradle_wake_node.index, VLIB_NODE_STATE_POLLING);
+}
+
+/* The process has more to do and steps aside for one turn of the main loop.
+
+   The loop does not know of a process which yielded. With no input node
+   polling on this thread, which is how it is when the interfaces are on
+   workers, it sleeps until its next timer: a millisecond, for every slice of
+   a batch. So it is told not to sleep in its next turn. It is also told to
+   look at its files in that turn, which it otherwise does once in 1024
+   turns: the turns are now as long as a slice, and the CLI, the API and the
+   netlink socket of linux-nl would wait for half a second.
+
+   A flush stops the workers for each of its slices, and VPP keeps them
+   running for some time after a stop: the next stop spins until then. That
+   time is waited out here instead, where the main loop runs. */
+static void
+cradle_yield (vlib_main_t *vm)
+{
+  f64 dt = vm->barrier_no_close_before - vlib_time_now (vm);
+
+  if (cradle_l3_main.is_flushing && !vlib_process_suspend_time_is_zero (dt))
+    {
+      vlib_process_suspend (vm, dt);
+      return;
+    }
+
+  vm->file_poll_skip_loops = 0;
+  if (vm->file_poll_no_sleep_epolls == 0)
+    vm->file_poll_no_sleep_epolls = 1;
+  vlib_process_yield (vm);
 }
 
 /*
@@ -315,10 +529,10 @@ cradle_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 
   while (1)
     {
-      /* with calls left over from the last slice the process only steps
-	 aside for one turn of the main loop */
-      if (cm->pending)
-	vlib_process_yield (vm);
+      /* with work left over from the last slice the process only steps
+	 aside */
+      if (cm->pending || cradle_l3_main.is_flushing)
+	cradle_yield (vm);
       else
 	vlib_process_wait_for_event (vm);
 
@@ -329,6 +543,7 @@ cradle_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 	continue;
 
       cradle_log_server_state (cm);
+      cm->is_signaled = 0;
       cradle_take (cm);
       cradle_slice (vm, cm);
     }
@@ -356,6 +571,7 @@ cradle_exit (vlib_main_t *vm)
     return 0;
 
   cm->is_started = 0;
+  vlib_node_set_state (vm, cradle_wake_node.index, VLIB_NODE_STATE_DISABLED);
 
   /* What was taken and not executed is answered by the control thread, as
      what is still queued is. */

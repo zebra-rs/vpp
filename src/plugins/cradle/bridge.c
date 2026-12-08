@@ -169,6 +169,42 @@ cradle_req_add_stat (cradle_req_t *r, const char *name, uint64_t packets)
   return 0;
 }
 
+cradle_dump_entry_t *
+cradle_req_add_dump_entry (cradle_req_t *r)
+{
+  cradle_dump_entry_t *e;
+
+  if (r->dump.n_entries == r->dump.n_alloc)
+    {
+      uint32_t n = r->dump.n_alloc ? 2 * r->dump.n_alloc : 64;
+
+      e = realloc (r->dump.entries, n * sizeof (*e));
+      if (e == 0)
+	return 0;
+      r->dump.entries = e;
+      r->dump.n_alloc = n;
+    }
+
+  e = r->dump.entries + r->dump.n_entries++;
+  memset (e, 0, sizeof (*e));
+  return e;
+}
+
+int
+cradle_dump_entry_set_members (cradle_dump_entry_t *e, const uint32_t *members, uint32_t n)
+{
+  if (n == 0)
+    return 0;
+
+  e->members = malloc (n * sizeof (members[0]));
+  if (e->members == 0)
+    return -1;
+
+  memcpy (e->members, members, n * sizeof (members[0]));
+  e->n_members = n;
+  return 0;
+}
+
 void
 cradle_req_free_reply (cradle_req_t *r)
 {
@@ -178,6 +214,13 @@ cradle_req_free_reply (cradle_req_t *r)
       free (r->get_stats.entries);
       r->get_stats.entries = 0;
       r->get_stats.n_entries = r->get_stats.n_alloc = 0;
+      break;
+    case CRADLE_OP_DUMP:
+      for (uint32_t i = 0; i < r->dump.n_entries; i++)
+	free (r->dump.entries[i].members);
+      free (r->dump.entries);
+      r->dump.entries = 0;
+      r->dump.n_entries = r->dump.n_alloc = 0;
       break;
     default:
       break;

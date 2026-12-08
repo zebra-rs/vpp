@@ -82,7 +82,7 @@ extern void ip6_mfib_table_destroy(ip6_mfib_t *fib);
  * @brief
  *  Add/remove the interface from the accepting list of the special MFIB entries
  */
-extern void ip6_mfib_interface_enable_disable(u32 sw_if_index,
+__clib_export extern void ip6_mfib_interface_enable_disable(u32 sw_if_index,
                                               int is_enable);
 
 /**

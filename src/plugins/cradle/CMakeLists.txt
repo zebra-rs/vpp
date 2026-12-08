@@ -92,6 +92,7 @@ add_vpp_plugin(cradle
   cli.c
   config.c
   cradle.c
+  l3.c
   server.cc
 
   LINK_LIBRARIES
