@@ -23,10 +23,15 @@ typedef struct
      not counted */
   u32 n_routes;
   fib_mpls_label_t *labels; /* which it puts on a packet, the outermost first */
-  u16 epoch;		    /* of the resync it was last set in */
+  /* SRv6: the segments a packet is sent through, the first to be visited
+     first. They are an SR policy of VPP, see srv6.c. */
+  ip6_address_t *segs;
+  u16 epoch; /* of the resync it was last set in */
   u8 has_gateway;
-  u8 is_ip6; /* the family of the gateway */
-  u8 encap;  /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
+  u8 is_ip6;	 /* the family of the gateway */
+  u8 encap;	 /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
+  u8 srv6_mode;	 /* CRADLE_SRV6_MODE_* */
+  u8 has_policy; /* the SR policy of the segments is there */
 } cradle_nexthop_t;
 
 typedef struct
@@ -89,6 +94,9 @@ typedef struct
   u8 payload;	 /* dpo_proto_t, what the entry for the last label says is under it */
   u8 has_neos;	 /* there is an entry for the label with others under it */
 } cradle_ilm_t;
+
+/* how many entries of a dump are filled in at once */
+#define CRADLE_DUMP_PART_ENTRIES 256
 
 #define CRADLE_ROUTE_PAGE_LOG2 12
 #define CRADLE_ROUTE_PAGE_SIZE (1 << CRADLE_ROUTE_PAGE_LOG2)
@@ -200,3 +208,34 @@ void cradle_l3_resync_begin (vlib_main_t *vm, cradle_req_t *r);
 int cradle_l3_resync_end (vlib_main_t *vm, cradle_req_t *r, f64 deadline);
 
 u8 *format_cradle_nexthop (u8 *s, va_list *args);
+
+/*
+ * For the other files of the L3 calls, srv6.c.
+ */
+
+typedef struct
+{
+  cradle_status_t status;
+  char msg[sizeof (((cradle_req_t *) 0)->error)];
+} l3_err_t;
+
+/* Sets the error and returns -1. */
+int l3_fail (l3_err_t *e, cradle_status_t status, const char *fmt, ...);
+
+void l3_mk_addr (const cradle_ip_t *ip, ip46_address_t *a);
+void l3_mk_ip (const ip46_address_t *a, int is_ip6, u8 len, cradle_ip_t *ip);
+
+/* The pair of the interface which Linux names by its ifindex or, if that is
+   0, by its name. 0 with the error set if there is none. */
+lcp_itf_pair_t *l3_pair_find (u32 oif_index, const char *oif, l3_err_t *e);
+
+cradle_table_t *l3_table_find (u32 table_id);
+
+/* The table, which is created if VPP does not have it. 0 if the id is not
+   one of a table. */
+cradle_table_t *l3_table_get (vlib_main_t *vm, u32 table_id);
+
+cradle_nexthop_t *l3_nexthop_find (u32 id);
+
+/* What a dump says of a nexthop. */
+void l3_dump_nexthop (cradle_dump_entry_t *de, cradle_nexthop_t *nh);

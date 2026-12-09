@@ -8,7 +8,9 @@ features:
   - Neighbours
   - MPLS labels on a nexthop, pipe or uniform TTL
   - Incoming MPLS labels (AddIlm, DelIlm), swapped, popped at the penultimate hop, or popped into a table for IPv4 and IPv6 alike
-  - Dump of routes, labels and nexthops, GetFibSummary, GetStats
+  - SRv6 local SIDs (AddLocalSid, DelLocalSid) as local SIDs of VPP, with End.DT46 as a behaviour of the plugin
+  - SRv6 segments on a nexthop, as an SR policy of VPP, encapsulated or inserted; SetSrv6EncapSource
+  - Dump of routes, labels, SIDs and nexthops, GetFibSummary, GetStats
   - GetCapabilities
   - A restarted client takes over what the last one programmed and removes what it did not send again (ResyncBegin, ResyncEnd), or starts from nothing
   - The other RPCs answer UNIMPLEMENTED

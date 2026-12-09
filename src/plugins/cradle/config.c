@@ -7,11 +7,16 @@
    section. */
 
 #include <cradle/cradle.h>
+#include <cradle/srv6.h>
+
+#include <vnet/ip/ip.h>
 
 static clib_error_t *
 cradle_config (vlib_main_t *vm, unformat_input_t *input)
 {
   clib_error_t *err = 0;
+  ip6_address_t prefix;
+  u32 prefix_len;
   char *name;
 
   while (err == 0 && unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
@@ -21,6 +26,9 @@ cradle_config (vlib_main_t *vm, unformat_input_t *input)
 	  err = cradle_set_socket_name (name);
 	  vec_free (name);
 	}
+      else if (unformat (input, "srv6-bsid-prefix %U/%u", unformat_ip6_address, &prefix,
+			 &prefix_len))
+	err = cradle_srv6_set_bsid_prefix (&prefix, prefix_len);
       else
 	err = clib_error_return (0, "unknown input '%U'", format_unformat_error, input);
     }
@@ -33,12 +41,18 @@ VLIB_CONFIG_FUNCTION (cradle_config, "cradle");
 typedef struct
 {
   u8 *socket_name;
+  u8 *srv6_bsid_prefix;
 } cradle_yaml_config_t;
 
-static clib_config_field_t cradle_yaml_config_fields[] = CLIB_CONFIG_FIELDS (CLIB_CONFIG_VALUE (
-  "socket-name", cradle_yaml_config_t, socket_name, clib_config_type_string,
-  .help = "path of the Unix socket which the gRPC server listens on, cradle.sock in the "
-	  "runtime-dir of process if not given"));
+static clib_config_field_t cradle_yaml_config_fields[] = CLIB_CONFIG_FIELDS (
+  CLIB_CONFIG_VALUE (
+    "socket-name", cradle_yaml_config_t, socket_name, clib_config_type_string,
+    .help = "path of the Unix socket which the gRPC server listens on, cradle.sock in the "
+	    "runtime-dir of process if not given"),
+  CLIB_CONFIG_VALUE (
+    "srv6-bsid-prefix", cradle_yaml_config_t, srv6_bsid_prefix, clib_config_type_string,
+    .help = "IPv6 prefix, /96 or shorter, of the addresses by which VPP names the nexthops "
+	    "with SRv6 segments, fd63:7261:646c:6500::/64 if not given"));
 
 static clib_error_t *
 cradle_yaml_config_apply (vlib_main_t *vm, void *data)
@@ -52,6 +66,21 @@ cradle_yaml_config_apply (vlib_main_t *vm, void *data)
 
       err = cradle_set_socket_name (name);
       vec_free (name);
+    }
+
+  if (err == 0 && c->srv6_bsid_prefix)
+    {
+      unformat_input_t in;
+      ip6_address_t prefix;
+      u32 prefix_len;
+
+      unformat_init_vector (&in, vec_dup (c->srv6_bsid_prefix));
+      if (unformat (&in, "%U/%u", unformat_ip6_address, &prefix, &prefix_len))
+	err = cradle_srv6_set_bsid_prefix (&prefix, prefix_len);
+      else
+	err =
+	  clib_error_return (0, "srv6-bsid-prefix '%v' is not an IPv6 prefix", c->srv6_bsid_prefix);
+      unformat_free (&in);
     }
 
   return err;

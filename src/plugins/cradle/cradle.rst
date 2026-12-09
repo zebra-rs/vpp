@@ -11,8 +11,9 @@ programs VPP without a daemon in between. The service is defined by
 What the plugin executes is the routed part of the contract: ports as
 routed interfaces in a VRF, nexthops and their groups, IPv4 and IPv6 routes,
 MPLS labels, those a nexthop puts on a packet and those a packet comes
-with, neighbours, and the dump of what it was given. A call for anything
-else, SRv6, bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
+with, the local SIDs of SRv6 and the segments a nexthop puts on a packet,
+neighbours, and the dump of what it was given. A call for anything else,
+bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
 
 The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
 
@@ -58,6 +59,11 @@ With a YAML startup configuration:
 ``socket-name`` is the path of the Unix socket, ``cradle.sock`` in the
 runtime directory of VPP if it is not given. It must be an absolute path.
 The server listens on a Unix socket only, never on TCP.
+
+``srv6-bsid-prefix`` is an IPv6 prefix of 96 bits or less,
+``fd63:7261:646c:6500::/64`` if it is not given. A nexthop with segments has
+an address under it in the default table of VPP, see `SRv6`_. Nothing else
+may be routed there, and no router should be told of the prefix.
 
 The plugin works next to linux-cp and linux-nl, and needs this of them:
 
@@ -119,9 +125,10 @@ What the calls do
        path which the FIB resolves in the table of the route; with an
        interface alone the prefix is on that link. ``labels`` are put on
        the packets of a route which uses it, the first one outermost, see
-       `Labels`_. A nexthop with segments or a tunnel is kept as well, and
-       a route which uses it answers ``UNIMPLEMENTED``. ``backup_id`` is
-       kept and not used.
+       `Labels`_. With ``segs`` the packets are sent through those
+       segments instead, see `SRv6`_. A nexthop into a tunnel is kept as
+       well, and a route which uses it answers ``UNIMPLEMENTED``.
+       ``backup_id`` is kept and not used.
    * - ``SetNexthopGroup``
      - Kept by its id. The paths of its members are the paths of a route
        which uses it; a member which is there twice is one path of twice
@@ -146,6 +153,16 @@ What the calls do
        into a bridge domain.
    * - ``DelIlm``
      - The label is removed. One which is not there is not an error.
+   * - ``AddLocalSid``
+     - A local SID of VPP with the behaviour of VPP which does the same,
+       see `SRv6`_. One which is there and is set as something else is made
+       anew. ``UNIMPLEMENTED`` for a behaviour or a flavor VPP does not
+       have.
+   * - ``DelLocalSid``
+     - The SID is removed. One which is not there is not an error.
+   * - ``SetSrv6EncapSource``
+     - The address which packets that are given segments are sent from.
+       The nexthops with segments which are there are made again with it.
    * - ``SetNeighbor4``, ``SetNeighbor6``
      - A neighbour of the interface, as linux-nl would have learnt it.
    * - ``SetPort``
@@ -155,11 +172,12 @@ What the calls do
      - The interface goes back to the default table. A port which was not
        set is not an error.
    * - ``Dump``
-     - The routes of a family or the labels, with the nexthop of each if
-       ``resolve`` is set, or the nexthops and groups. Routes are read
-       back from the FIB in parts between which the main loop runs, so the
-       dump is not a snapshot. A dump of anything else answers
-       ``UNIMPLEMENTED``.
+     - The routes of a family, the labels or the local SIDs, with the
+       nexthop of each if ``resolve`` is set, or the nexthops and groups.
+       After the SIDs come the segments of the nexthops which have some.
+       Routes are read back from the FIB in parts between which the main
+       loop runs, so the dump is not a snapshot. A dump of anything else
+       answers ``UNIMPLEMENTED``.
    * - ``GetFibSummary``
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
@@ -177,9 +195,9 @@ What the calls do
        nothing.
 
 A table of VPP has the id of the table of Linux. Table 0 is the default
-table of VPP, the main table of Linux. Any other is made when a route or a
-port first names it, and deleted when the client goes or when a resync ends
-and nothing is in it, see `Clients`_.
+table of VPP, the main table of Linux. Any other is made when a route, a
+port, a label or a SID first names it, and deleted when the client goes or
+when a resync ends and nothing is in it, see `Clients`_.
 
 The source ``cradle`` ranks above that of linux-nl and below the routes of
 the interfaces: a prefix which an address of VPP puts on a link stays there
@@ -194,7 +212,8 @@ was not set again and no route and no label uses it: the client never
 deletes one, and sets the id again for a route to come. A group is
 forgotten with the last route which uses it. Setting an id again changes
 what later routes and labels get and leaves those which were added with it
-as they are.
+as they are, but for its segments: a route goes through those by the
+nexthop, and follows.
 
 The plugin keeps no copy of the routes. It adds them to the FIB of VPP and
 remembers the id each was added with, by the index of the FIB entry.
@@ -287,6 +306,126 @@ Two members of a group which have the same gateway and interface and
 different labels are one path to the FIB of VPP, which tells paths apart by
 gateway and interface. The first one is the path.
 
+SRv6
+----
+
+VPP has SRv6 of its own, and the plugin drives that. What a client made is
+in ``show sr localsids`` and ``show sr policies`` next to what an operator
+configured, with the counters VPP keeps for each.
+
+A local SID of the contract is a local SID of VPP:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - ``behavior``
+     - In VPP
+   * - End
+     - ``end``.
+   * - End.X, and uA with an address
+     - ``end.x``, to the neighbour ``nh6`` on the interface ``oif``, or to
+       the gateway and the interface of the nexthop ``nexthop_id``. Behind
+       a uA which is a whole address there is no room for another
+       micro-SID, so there is nothing to shift.
+   * - uN
+     - ``un.flex``. The SID is a prefix: the block, ``lb_bits`` long,
+       which every node of the domain has, and behind it the micro-SID of
+       this node, which is shifted out of the destination. If no other
+       micro-SID follows, the next segment of the routing header is taken,
+       as by End.
+   * - uA.lib, the uA as the micro-SID behind that of the node
+     - ``ua``: shifted out likewise, and the packet goes to the neighbour.
+   * - End.T
+     - ``end.t``, with the table ``vrf_table_id``.
+   * - End.DT4, End.DT6
+     - ``end.dt4`` and ``end.dt6``, with that table.
+   * - End.DT46
+     - A behaviour of the plugin, see below.
+   * - End.DX4, End.DX6
+     - ``end.dx4`` and ``end.dx6``, to the gateway and the interface of the
+       nexthop ``nexthop_id``.
+   * - anything else
+     - ``UNIMPLEMENTED``: a uN with a table of its own, End.B6.Encaps, the
+       bridged ones (End.DT2U, End.DT2M, End.DX2, End.DX2V), End.M,
+       End.Replace, End.X.Replace and End.Replicate.
+
+The table of a SID is made if it is not there, and stays while the SID
+does. Of the flavors, PSP is handed to VPP. USP and USD answer
+``UNIMPLEMENTED``: VPP drops a packet which comes to an End or a uN SID with
+no segment left, whatever is in it. A SID which is set again as it is stays
+as it is, with its counters.
+
+The contract has one SID for a table and both families, End.DT46: the SID
+of a VRF of an L3VPN serves its IPv4 and its IPv6 routes. VPP has End.DT4
+and End.DT6. So the plugin registers a behaviour with the SRv6 of VPP, as
+the SRv6 plugins of VPP do, and its node ``cradle-srv6-end-dt46`` takes the
+IPv6 header off, with a routing header whose segments are used up if there
+is one, and looks the packet up in the IPv4 or in the IPv6 table by what
+the last header says is under it. Anything else under it, and a routing
+header with segments left, is dropped and counted as bad traffic of the
+SID. VPP lists it as ``cradle.dt46``, and an operator can make one too:
+
+.. code-block:: console
+
+   vpp# sr localsid address fcbb:bbbb:1:40:: behavior cradle.dt46 100
+
+A nexthop with ``segs`` is an SR policy of VPP, with the segments in the
+order they are visited, at most 16. With ``encap_mode`` 0 or 1 the packet
+is put into a new IPv6 packet to the first of them, with a routing header
+if there are more than one; with 2 the routing header is inserted into the
+packet, which then has to be an IPv6 one: an IPv4 route through such a
+nexthop answers ``INVALID_ARGUMENT``.
+
+VPP knows a policy by an address, its binding SID, and steers a prefix into
+a policy with a route through that address in a table it keeps for the
+purpose. The plugin does the same with two tables of its own, one for the
+IPv4 routes and one for the IPv6 routes. The address of a nexthop is
+``srv6-bsid-prefix`` with the id of the nexthop in the last 32 bits, and a
+route through the nexthop is a route of the plugin like any other, with a
+path through that address:
+
+.. code-block:: console
+
+   vpp# show ip fib table 1 10.1.2.0/24
+   10.1.2.0/24 fib:1 index:57 locks:2
+     cradle refs:1 entry-flags:uRPF-exempt, src-flags:added,contributing,active,
+       path-list:[77] locks:2 flags:shared, uPRF-list:65 len:0 itfs:[]
+         path:[95] pl-index:77 ip6 weight=1 pref=0 recursive:  oper-flags:resolved,
+           via fd63:7261:646c:6500::4 in fib:7 via-fib:56 via-dpo:[dpo-load-balance:51]
+
+    forwarding:   unicast-ip4-chain
+     [@0]: dpo-load-balance: [proto:ip4 index:56 buckets:1 uRPF:65 to:[0:0]]
+       [0] [@14]: dpo-load-balance: [proto:ip4 index:51 buckets:1 uRPF:-1 to:[0:0]]
+             [0] [@13]: SR: Segment List index:[0]
+           Segments:< fcbb:bbbb:3:40::,  > - Weight: 1
+
+What follows from that:
+
+* Several such nexthops make a group, and a route goes with a flush or at
+  the end of a resync, as every route of the plugin does.
+* A nexthop whose segments are set again changes the routes which are
+  there: they go through the address, and that leads to the new policy.
+* VPP sends the packet by its own route to the first segment, in the
+  default table. The gateway and the interface of such a nexthop are not
+  used.
+* The address is in the default table as well, which is where VPP puts a
+  binding SID: a packet which is sent to it goes through the segments.
+  Hence a prefix which is routed nowhere.
+* The source of the new packet is the address of ``SetSrv6EncapSource``,
+  or without one that of ``set sr encaps source``. VPP writes it into a
+  policy when the policy is made, so a new source makes every policy of the
+  plugin anew, with the workers stopped.
+* Segments lead to no interface, and VPP drops a packet to one of its own
+  addresses whose source it reaches through none. The routes through
+  segments are exempt from that check, as those are which VPP steers into
+  a policy itself: a host behind another PE reaches the address a PE has in
+  the VRF.
+* If VPP does not take the policy, because the address is in use, the call
+  answers ``FAILED_PRECONDITION``, the nexthop is kept without its
+  segments, and a route through it is refused.
+* A label whose nexthop has segments answers ``UNIMPLEMENTED``.
+
 Clients
 -------
 
@@ -304,8 +443,8 @@ client, by the first call with which it changes anything:
   Everything stays and forwards. The client sends what it wants VPP to
   hold, in any order and for as long as it takes to learn it, and then
   ``ResyncEnd``, at which the plugin removes what was not sent: routes,
-  labels, nexthops and groups which nothing uses, the bindings of ports,
-  and the tables nothing is left in. A label which is sent again is changed
+  labels, local SIDs, nexthops and groups which nothing uses, the bindings
+  of ports, and the tables nothing is left in. A label which is sent again is changed
   where it is, and forwards meanwhile, unless it becomes of another kind
   in the table above. A route which is sent again by another
   nexthop id is replaced as any route is. One which is not sent keeps the
@@ -315,8 +454,9 @@ client, by the first call with which it changes anything:
 
 any other call
   Everything is removed before the call is executed: the routes, the
-  labels, the nexthops and groups, the bindings of the ports, and the
-  tables. That is
+  labels, the local SIDs, the nexthops and groups with the policies of
+  their segments, the bindings of the ports, and the tables. The source
+  of ``SetSrv6EncapSource`` is forgotten. That is
   what a client gets which does not know of resyncs, and one which wants
   to start from nothing.
 
@@ -422,7 +562,9 @@ Showing the state
                   5 added, 0 deleted, 0 not there, 0 left to VPP, 0 failed
    labels:        4, 5 set, 0 deleted, 0 not there, 0 failed
                   MPLS enabled on 3 interfaces
-   nexthops:      2, 0 groups
+   SIDs:          4, 4 set, 0 deleted, 0 not there, 0 failed
+   nexthops:      3, 0 groups
+                  1 with segments, 0 failed, sent from fcbb:bbbb:1::
    ports:         0, 1 tables, 0 moves of an interface
    neighbours:    6 set
    flushes:       0, 0 routes removed
@@ -432,6 +574,13 @@ Showing the state
    nexthop 1: via 10.0.12.2 ifindex 7, 2 routes
    nexthop 2: via fe80::fe:eff:fede:23f2 ifindex 7, 2 routes
    nexthop 3: via 10.0.12.2 ifindex 7 labels 16003 24000 pipe, 1 routes
+   nexthop 4: via fe80::fe:f0ff:fe98:63d3 ifindex 7 segs fcbb:bbbb:3:40:: encaps, 2 routes
+
+   vpp# show cradle sids
+   SID fcbb:bbbb:1::/48 uN block 32
+   SID fcbb:bbbb:1:40::/128 End.DT46 table 1
+   SID fcbb:bbbb:1:e000::/128 uA block 32 via 2001:db8:12::2 ifindex 7 nexthop 2
+   SID fcbb:bbbb:e000::/48 uA.lib block 32 via 2001:db8:12::2 ifindex 7 nexthop 2
 
    vpp# show cradle ports
    port e1: tap1, table 1
@@ -443,11 +592,14 @@ argument could not be read, which is answered without the main thread, and
 ``refused`` when VPP was stopping. The routes themselves are in ``show ip
 fib`` and ``show ip6 fib``, and the labels in ``show mpls fib``, under the
 source ``cradle``. The ``routes`` of a nexthop count the labels which use it
-as well. The line about MPLS is there once there was a label.
+as well. The line about MPLS is there once there was a label, and the one
+about segments once a nexthop had some or a source was set. The SIDs are in
+``show sr localsids`` and the nexthops with segments in ``show sr
+policies``.
 
 ``flushes`` counts the times everything was removed for a new client, and
 ``resyncs`` the begins of a resync, with the routes each way took away; a
-label counts as a route there.
+label and a SID count as routes there.
 
 ``GetStats`` returns the same counters. It is the call which zebra-rs probes
 an engine with.
@@ -474,6 +626,12 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock ilm add 16003 2 swap
    $ cradle_test_client /run/vpp/cradle.sock ilm add 24000 3 pop-l3 table 100
    $ cradle_test_client /run/vpp/cradle.sock dump mpls resolve
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:1::/48 uN block 32
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:1:40:: End.DT46 table 100
+   $ cradle_test_client /run/vpp/cradle.sock source fcbb:bbbb:1::
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 4 seg fcbb:bbbb:2:: seg fcbb:bbbb:3:40::
+   $ cradle_test_client /run/vpp/cradle.sock route add 10.1.2.0/24 4 table 100
+   $ cradle_test_client /run/vpp/cradle.sock dump srv6
    $ cradle_test_client /run/vpp/cradle.sock port set e1 100
    $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
    $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
@@ -491,13 +649,15 @@ commands.
 
 ``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
 the server, routes, groups, tables, the labels of a nexthop and each kind
-of incoming label, the refusals, the capabilities, a resync and a new
-client which knows of none. There is no linux-cp in it, so its nexthops are
-gateways without an interface, and no packet goes through it. Ports,
-interfaces and forwarding are tested with zebra-rs as the client, by the
-features ``vpp_cradle``, ``vpp_vrf_cradle`` and ``vpp_l3vpn_mpls`` of its
-BDD suite; the last one is an L3VPN over three VPP routers, with packets
-of both families under one label of a VRF.
+of incoming label, the local SIDs, the nexthops with segments, the
+refusals, the capabilities, a resync and a new client which knows of none.
+There is no linux-cp in it, so its nexthops are gateways without an
+interface, it has no SID to a neighbour, and no packet goes through it.
+Ports, interfaces and forwarding are tested with zebra-rs as the client, by
+the features ``vpp_cradle``, ``vpp_vrf_cradle``, ``vpp_l3vpn_mpls`` and
+``vpp_l3vpn_srv6`` of its BDD suite; the last two are an L3VPN over three
+VPP routers, with packets of both families under one label of a VRF, and
+to one SID of a VRF.
 
 The proto
 ---------

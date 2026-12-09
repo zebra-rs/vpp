@@ -300,6 +300,9 @@ public:
   Unary *SetNeighbor6 (Ctx *, const cradle::v1::Neighbor6 *, Empty *) override;
   Unary *AddIlm (Ctx *, const cradle::v1::Ilm *, Empty *) override;
   Unary *DelIlm (Ctx *, const cradle::v1::IlmDel *, Empty *) override;
+  Unary *AddLocalSid (Ctx *, const cradle::v1::LocalSid *, Empty *) override;
+  Unary *DelLocalSid (Ctx *, const cradle::v1::LocalSidDel *, Empty *) override;
+  Unary *SetSrv6EncapSource (Ctx *, const cradle::v1::Srv6EncapSource *, Empty *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
 							 const cradle::v1::DumpRequest *) override;
   Unary *GetCapabilities (Ctx *, const cradle::v1::CapabilitiesRequest *,
@@ -674,8 +677,22 @@ Service::SetNexthop (Ctx *ctx, const cradle::v1::Nexthop *request, Empty *)
     }
   nh.is_pipe = request->mpls_pipe_ttl ();
 
-  if (request->segs_size ())
-    nh.encap |= CRADLE_NH_ENCAP_SRV6;
+  if (request->segs_size () > CRADLE_MAX_SEGS)
+    return Reject (ctx, id + ": " + std::to_string (request->segs_size ()) + " segments, " +
+			  std::to_string (CRADLE_MAX_SEGS) + " is the most");
+  for (const std::string &seg : request->segs ())
+    {
+      cradle_ip_t ip;
+
+      if (!ParseAddr (seg, true, &ip))
+	return Reject (ctx, id + ": segment '" + seg + "' is not an IPv6 address");
+      memcpy (nh.segs[nh.n_segs++], ip.addr, sizeof (ip.addr));
+    }
+  if (request->encap_mode () > 255)
+    return Reject (ctx, id + ": " + std::to_string (request->encap_mode ()) +
+			  " is not a way to put segments on");
+  nh.srv6_mode = request->encap_mode ();
+
   if (!request->gtp_dst ().empty ())
     nh.encap |= CRADLE_NH_ENCAP_GTP;
   if (!request->vxlan_vtep ().empty ())
@@ -847,6 +864,88 @@ Service::DelIlm (Ctx *ctx, const cradle::v1::IlmDel *request, Empty *)
   return c;
 }
 
+/* "address", with the length beside it: the bits beyond the length are
+   cleared, and no length is that of an address */
+static bool
+ParseSid (const std::string &s, uint32_t len, cradle_ip_t *ip)
+{
+  if (len == 0)
+    len = 128;
+  return len <= 128 && ParsePrefix (s + "/" + std::to_string (len), true, ip);
+}
+
+static std::string
+BadSid (const std::string &sid, uint32_t len)
+{
+  return "SID '" + sid + "' with a length of " + std::to_string (len) + " is not an IPv6 prefix";
+}
+
+grpc::ServerUnaryReactor *
+Service::AddLocalSid (Ctx *ctx, const cradle::v1::LocalSid *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_LOCAL_SID));
+  auto &sid = c->req.add_local_sid;
+
+  if (!ParseSid (request->sid (), request->prefix_len (), &sid.sid))
+    return Reject (ctx, BadSid (request->sid (), request->prefix_len ()));
+
+  if (!request->nh6 ().empty ())
+    {
+      if (!ParseAddr (request->nh6 (), true, &sid.nh6))
+	return Reject (ctx, "SID " + request->sid () + ": nh6 '" + request->nh6 () +
+			      "' is not an IPv6 address");
+      sid.has_nh6 = 1;
+    }
+
+  if (request->lb_bits () > 128 || request->ln_bits () > 128 || request->fun_bits () > 128 ||
+      request->arg_bits () > 128)
+    return Reject (ctx, "SID " + request->sid () + ": a part of it is longer than an address");
+
+  sid.behavior = request->behavior ();
+  sid.flavors = request->flavors ();
+  sid.table_id = request->vrf_table_id ();
+  sid.oif_index = request->oif ();
+  sid.nexthop_id = request->nexthop_id ();
+  sid.lb_bits = request->lb_bits ();
+  sid.ln_bits = request->ln_bits ();
+  sid.fun_bits = request->fun_bits ();
+  sid.arg_bits = request->arg_bits ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelLocalSid (Ctx *ctx, const cradle::v1::LocalSidDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_LOCAL_SID));
+
+  if (!ParseSid (request->sid (), request->prefix_len (), &c->req.del_local_sid.sid))
+    return Reject (ctx, BadSid (request->sid (), request->prefix_len ()));
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+/* No address is the unspecified one: the engine has none of its own then. */
+grpc::ServerUnaryReactor *
+Service::SetSrv6EncapSource (Ctx *ctx, const cradle::v1::Srv6EncapSource *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_SRV6_ENCAP_SOURCE));
+  cradle_ip_t *addr = &c->req.set_srv6_encap_source.addr;
+
+  if (request->addr ().empty ())
+    {
+      memset (addr, 0, sizeof (*addr));
+      addr->is_ip6 = 1;
+    }
+  else if (!ParseAddr (request->addr (), true, addr))
+    return Reject (ctx, "source '" + request->addr () + "' is not an IPv6 address");
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
 grpc::ServerWriteReactor<cradle::v1::DumpEntry> *
 Service::Dump (Ctx *ctx, const cradle::v1::DumpRequest *request)
 {
@@ -888,10 +987,60 @@ MplsOpName (uint32_t action)
   return "unknown";
 }
 
+/* Srv6LocalSidEntry.behavior, by LocalSid.behavior */
+static std::string
+Srv6BehaviorName (uint32_t behavior)
+{
+  static const char *const names[] = {
+    "End",   "End.X",	"End.DT4",  "End.DT6",	"End.DT46", "End.B6.Encaps", "uN",
+    "uA",    "uA.lib",	"End.DT2U", "End.DT2M", "End.M",    "End.Replace",   "End.X.Replace",
+    "End.T", "End.DX4", "End.DX6",  "End.DX2",	"End.DX2V", "End.Replicate",
+  };
+
+  if (behavior < sizeof (names) / sizeof (names[0]))
+    return names[behavior];
+  return "unknown";
+}
+
+static std::string
+FormatAddr6 (const uint8_t *addr)
+{
+  char buf[INET6_ADDRSTRLEN] = "";
+
+  inet_ntop (AF_INET6, addr, buf, sizeof (buf));
+  return buf;
+}
+
 static void
 FillDumpEntry (const cradle_dump_entry_t &e, cradle::v1::DumpEntry *entry)
 {
   entry->Clear ();
+
+  if (e.is_sid)
+    {
+      cradle::v1::Srv6LocalSidEntry *s = entry->mutable_srv6_localsid ();
+
+      s->set_sid (FormatAddr (e.prefix));
+      s->set_prefix_len (e.prefix.len);
+      s->set_behavior (Srv6BehaviorName (e.action));
+      s->set_flavors (e.flags);
+      s->set_vrf (e.table_id);
+      s->set_nexthop_id (e.id);
+      if (e.has_nexthop)
+	FillNexthop (e, s->mutable_nh ());
+      return;
+    }
+
+  if (e.is_segs)
+    {
+      cradle::v1::Srv6EncapEntry *s = entry->mutable_srv6_encap ();
+
+      s->set_nexthop_id (e.id);
+      s->set_mode (e.srv6_mode == CRADLE_SRV6_MODE_INSERT ? "insert" : "encaps");
+      for (uint32_t i = 0; i < e.n_segs; i++)
+	s->add_segs (FormatAddr6 (e.segs[i]));
+      return;
+    }
 
   if (e.is_route)
     {

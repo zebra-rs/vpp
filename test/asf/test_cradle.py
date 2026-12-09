@@ -2,6 +2,7 @@
 """cradle plugin test"""
 
 import os
+import re
 import stat
 import subprocess
 import unittest
@@ -76,6 +77,12 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(r.returncode, 1, f"{args}: {r.stdout}")
         self.assertIn(f"status {status}:", r.stderr)
         return r.stderr
+
+    def segments(self, show):
+        """the lists of segments which a show command of VPP prints, each once"""
+        # VPP prints a separator behind the last segment and takes it back
+        out = self.vapi.cli(show).replace("\x08", "")
+        return sorted(set(re.findall(r"Segments:< (.*?),\s+>", out)))
 
     def stats(self, instance=None):
         out = self.ok("stats", instance=instance)
@@ -214,8 +221,8 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "131", "via", "10.255.0.31", "ifindex", "4242")
         self.refused(9, "route", "add", "10.130.0.0/24", "131")
 
-        # UNIMPLEMENTED: a nexthop with segments is kept, a route cannot use it
-        self.ok("nexthop", "132", "via", "10.255.0.32", "seg", "2001:db8:132::1")
+        # UNIMPLEMENTED: a nexthop into a tunnel is kept, a route cannot use it
+        self.ok("nexthop", "132", "via", "10.255.0.32", "gtp", "10.255.0.99")
         self.refused(12, "route", "add", "10.130.0.0/24", "132")
 
         # INVALID_ARGUMENT is answered before the main thread sees the call
@@ -334,6 +341,209 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["label_dels_absent"], before["label_dels_absent"] + 1)
         self.assertEqual(after["label_errors"], before["label_errors"] + 3)
 
+    def test_sid(self):
+        """a local SID is one of VPP, with the behaviour which does the same"""
+        before = self.stats()
+
+        # the micro-SID of the node: 16 bits behind a block of 32
+        self.ok("sid", "add", "fcbb:bb01:1::/48", "uN", "block", "32")
+        self.ok("sid", "add", "fcbb:bb01:1:40::", "End.DT46", "table", "1910")
+        self.ok("sid", "add", "fcbb:bb01:1:41::", "End.DT4", "table", "1910")
+        self.ok("sid", "add", "fcbb:bb01:1:42::", "End.DT6", "table", "1910")
+        self.ok("sid", "add", "fcbb:bb01:1:43::", "End")
+        self.ok("sid", "add", "fcbb:bb01:1:44::", "End.T", "table", "1910", "psp")
+
+        self.assertIn(
+            "SR: localsid_index:", self.vapi.cli("show ip6 fib fcbb:bb01:1::/48")
+        )
+        # the one behaviour which is the plugin's: either family into the table
+        self.assertIn(
+            "cradle-srv6-end-dt46: table 1910",
+            self.vapi.cli("show ip6 fib fcbb:bb01:1:40::/128"),
+        )
+        sids = self.vapi.cli("show sr localsids")
+        for behavior in ("uN (flex)", "cradle.dt46", "DT4", "DT6", "End", "T"):
+            self.assertRegex(sids, rf"Behavior:\s+{re.escape(behavior)}")
+        self.assertRegex(sids, r"PSP:\s+True")
+        self.assertIn("ipv4-VRF:1910", self.vapi.cli("show ip fib table 1910"))
+
+        shown = self.vapi.cli("show cradle sids")
+        self.assertIn("SID fcbb:bb01:1::/48 uN block 32", shown)
+        self.assertIn("SID fcbb:bb01:1:44::/128 End.T table 1910 psp", shown)
+        dump = self.ok("dump", "srv6")
+        self.assertIn("sid fcbb:bb01:1::/48 uN flavors 0 table 0 id 0", dump)
+        self.assertIn("sid fcbb:bb01:1:40::/128 End.DT46 flavors 0 table 1910", dump)
+        self.assertIn("sid fcbb:bb01:1:44::/128 End.T flavors 1 table 1910", dump)
+        mid = self.stats()
+        self.assertEqual(mid["sids"], before["sids"] + 6)
+        self.assertEqual(mid["tables"], before["tables"] + 1)
+
+        # set again as it is, it stays; as something else, it is made anew
+        self.ok("sid", "add", "fcbb:bb01:1:40::", "End.DT46", "table", "1910")
+        self.assertEqual(self.vapi.cli("show sr localsids"), sids)
+        self.ok("sid", "add", "fcbb:bb01:1:41::", "End.DT6", "table", "1910")
+        self.assertIn("sid fcbb:bb01:1:41::/128 End.DT6", self.ok("dump", "srv6"))
+        self.assertNotRegex(self.vapi.cli("show sr localsids"), r"Behavior:\s+DT4")
+        self.assertEqual(self.stats()["sids"], mid["sids"])
+
+        # UNIMPLEMENTED: a behaviour VPP does not have, a micro-SID with a
+        # table, a number which is no behaviour, a flavor VPP does not do
+        self.refused(12, "sid", "add", "fcbb:bb01:1:50::", "End.DT2U")
+        self.refused(12, "sid", "add", "fcbb:bb01:1:53::", "End", "psp", "usd")
+        self.refused(
+            12, "sid", "add", "fcbb:bb01:2::/48", "uN", "block", "32", "table", "1910"
+        )
+        self.refused(12, "sid", "add", "fcbb:bb01:1:51::", "99")
+        # INVALID_ARGUMENT: a micro-SID which says no block, a SID to a
+        # neighbour which names none; NOT_FOUND: a nexthop which was never set
+        self.refused(3, "sid", "add", "fcbb:bb01:2::/48", "uN")
+        self.refused(3, "sid", "add", "fcbb:bb01:1:52::", "End.X")
+        self.refused(5, "sid", "add", "fcbb:bb01:1:52::", "End.X", "nexthop", "9999")
+        # FAILED_PRECONDITION: the prefix is a route already
+        self.ok("nexthop", "191", "via", "2001:db8:191::1")
+        self.ok("route", "add", "fcbb:bb01:3::/48", "191")
+        self.assertIn(
+            "VPP has a route",
+            self.refused(9, "sid", "add", "fcbb:bb01:3::/48", "uN", "block", "32"),
+        )
+        self.ok("route", "del", "fcbb:bb01:3::/48")
+        self.assertNotIn("fcbb:bb01:3::", self.vapi.cli("show sr localsids"))
+
+        # a SID which is not there is deleted without an error
+        for sid in ("1::/48", "1:40::", "1:41::", "1:42::", "1:43::", "1:44::", "9::"):
+            self.ok("sid", "del", f"fcbb:bb01:{sid}")
+        self.assertNotIn("fcbb:bb01:", self.vapi.cli("show sr localsids"))
+        self.assertNotIn(
+            "end-dt46", self.vapi.cli("show ip6 fib fcbb:bb01:1:40::/128")
+        )
+        after = self.stats()
+        self.assertEqual(after["sids"], before["sids"])
+        self.assertEqual(after["sid_dels"], before["sid_dels"] + 6)
+        self.assertEqual(after["sid_dels_absent"], before["sid_dels_absent"] + 1)
+        self.assertEqual(after["sid_errors"], before["sid_errors"] + 8)
+
+    def test_segments(self):
+        """a nexthop puts its segments on the packets of a route"""
+        before = self.stats()
+        self.ok("source", "fcbb:bb02:1::")
+        self.ok("nexthop", "201", "via", "fe80::1", "seg", "fcbb:bb02:3:40::")
+        self.ok("route", "add", "10.201.0.0/24", "201", "table", "2010")
+        self.ok("route", "add", "2001:db8:201::/64", "201", "table", "2010")
+
+        # the nexthop is a policy of VPP, by an address made of its id, and
+        # the routes of both families go through that
+        policies = self.vapi.cli("show sr policies")
+        self.assertIn("BSID: fd63:7261:646c:6500::c9", policies)
+        self.assertIn("EncapSrcIP: fcbb:bb02:1::", policies)
+        for show in (
+            "show ip fib table 2010 10.201.0.0/24",
+            "show ip6 fib table 2010 2001:db8:201::/64",
+        ):
+            fib = self.vapi.cli(show)
+            # exempt from the check of the source of a packet to VPP itself,
+            # which a route through no interface would fail
+            self.assertIn("cradle refs:1 entry-flags:uRPF-exempt", fib)
+            self.assertIn("via fd63:7261:646c:6500::c9 in fib:", fib)
+            self.assertIn("SR: Segment List index:", fib)
+            self.assertEqual(self.segments(show), ["fcbb:bb02:3:40::"])
+
+        # another source: the one policy there is is made again, and the
+        # routes find it
+        self.ok("source", "fcbb:bb02:1::1")
+        self.assertIn("EncapSrcIP: fcbb:bb02:1::1", self.vapi.cli("show sr policies"))
+        self.assertEqual(
+            self.segments("show ip fib table 2010 10.201.0.0/24"), ["fcbb:bb02:3:40::"]
+        )
+
+        # two of them are a group
+        self.ok("nexthop", "202", "seg", "fcbb:bb02:2::", "seg", "fcbb:bb02:3:40::")
+        self.ok("group", "210", "201", "202")
+        self.ok("route", "add", "10.202.0.0/24", "210", "group", "table", "2010")
+        self.assertIn(
+            "buckets:2", self.vapi.cli("show ip fib table 2010 10.202.0.0/24")
+        )
+        self.assertEqual(
+            self.segments("show ip fib table 2010 10.202.0.0/24"),
+            ["fcbb:bb02:2::, fcbb:bb02:3:40::", "fcbb:bb02:3:40::"],
+        )
+
+        # segments which are inserted: an IPv6 packet has the header for them
+        self.ok(
+            "nexthop", "203", "seg", "fcbb:bb02:2::", "seg", "fcbb:bb02:3::",
+            "mode", "insert",
+        )  # fmt: skip
+        self.ok("route", "add", "2001:db8:203::/64", "203")
+        self.assertIn("Behavior: SRH insertion", self.vapi.cli("show sr policies"))
+        self.assertEqual(
+            self.segments("show ip6 fib 2001:db8:203::/64"),
+            ["fcbb:bb02:2::, fcbb:bb02:3::"],
+        )
+        self.refused(3, "route", "add", "10.203.0.0/24", "203")
+        # and a labelled packet is not given segments
+        self.refused(12, "ilm", "add", "20100", "201", "swap")
+
+        dump = self.ok("dump", "srv6")
+        self.assertIn("segs id 201 encaps fcbb:bb02:3:40::\n", dump)
+        self.assertIn("segs id 202 encaps fcbb:bb02:2:: fcbb:bb02:3:40::\n", dump)
+        self.assertIn("segs id 203 insert fcbb:bb02:2:: fcbb:bb02:3::\n", dump)
+        shown = self.vapi.cli("show cradle nexthops")
+        self.assertIn("nexthop 201: via fe80::1 segs fcbb:bb02:3:40:: encaps", shown)
+        mid = self.stats()
+        self.assertEqual(mid["srv6_nexthops"], before["srv6_nexthops"] + 3)
+
+        # other segments: the routes which are there go through them
+        self.ok("nexthop", "201", "seg", "fcbb:bb02:4:40::")
+        self.assertEqual(
+            self.segments("show ip6 fib table 2010 2001:db8:201::/64"),
+            ["fcbb:bb02:4:40::"],
+        )
+        self.assertEqual(
+            self.segments("show ip fib table 2010 10.202.0.0/24"),
+            ["fcbb:bb02:2::, fcbb:bb02:3:40::", "fcbb:bb02:4:40::"],
+        )
+        # and the same again: the policy stays
+        adds = self.stats()["srv6_nexthop_adds"]
+        self.ok("nexthop", "201", "seg", "fcbb:bb02:4:40::")
+        self.assertEqual(self.stats()["srv6_nexthop_adds"], adds)
+
+        # INVALID_ARGUMENT: more segments than a nexthop takes, and one which
+        # is no IPv6 address
+        many = [w for i in range(17) for w in ("seg", f"fcbb:bb02:{i + 16:x}::")]
+        self.refused(3, "nexthop", "204", *many)
+        self.refused(3, "nexthop", "204", "seg", "10.255.0.4")
+
+        # FAILED_PRECONDITION: the address the nexthop would have is a route.
+        # The nexthop is kept, and a route through it is refused.
+        self.ok("nexthop", "206", "via", "2001:db8:206::1")
+        self.ok("route", "add", "fd63:7261:646c:6500::cd/128", "206")
+        refusal = self.refused(9, "nexthop", "205", "seg", "fcbb:bb02:5::")
+        self.assertIn("srv6-bsid-prefix", refusal)
+        self.refused(9, "route", "add", "10.205.0.0/24", "205")
+        self.assertIn(
+            "nexthop 205: segs fcbb:bb02:5:: encaps, which VPP did not take",
+            self.vapi.cli("show cradle nexthops"),
+        )
+        # the route out of the way, the nexthop set again is taken
+        self.ok("route", "del", "fd63:7261:646c:6500::cd/128")
+        self.ok("nexthop", "205", "seg", "fcbb:bb02:5::")
+        self.ok("route", "add", "10.205.0.0/24", "205")
+        self.assertEqual(self.segments("show ip fib 10.205.0.0/24"), ["fcbb:bb02:5::"])
+
+        # without its segments the nexthop has no policy any more
+        self.ok("route", "del", "10.205.0.0/24")
+        self.ok("nexthop", "205", "via", "2001:db8:205::1")
+        self.assertNotIn("6500::cd", self.vapi.cli("show sr policies"))
+        self.assertNotIn("segs id 205", self.ok("dump", "srv6"))
+
+        for prefix in ("10.201.0.0/24", "2001:db8:201::/64", "10.202.0.0/24"):
+            self.ok("route", "del", prefix, "table", "2010")
+        self.ok("route", "del", "2001:db8:203::/64")
+        after = self.stats()
+        self.assertEqual(after["srv6_nexthops"], before["srv6_nexthops"] + 3)
+        self.assertEqual(
+            after["srv6_nexthop_errors"], before["srv6_nexthop_errors"] + 1
+        )
+
     def test_capabilities(self):
         """the plugin says what it is and what it can do"""
         caps = self.ok("capabilities").splitlines()
@@ -356,6 +566,11 @@ class TestCradle(VppAsfTestCase):
         self.ok("route", "add", "10.153.0.0/24", "151", "table", "1510", instance=5151)
         self.ok("ilm", "add", "15100", "151", "swap", instance=5151)
         self.ok("ilm", "add", "15101", "152", "swap", instance=5151)
+        self.ok("sid", "add", "fcbb:bb03:1:40::", "End.DT46", instance=5151)
+        self.ok("sid", "add", "fcbb:bb03:1:41::", "End.DT4", instance=5151)
+        self.ok("nexthop", "153", "seg", "fcbb:bb03:3:40::", instance=5151)
+        self.ok("nexthop", "154", "seg", "fcbb:bb03:4:40::", instance=5151)
+        self.ok("route", "add", "10.154.0.0/24", "153", instance=5151)
         before = self.stats()
 
         # another client reads: that decides nothing
@@ -377,12 +592,30 @@ class TestCradle(VppAsfTestCase):
         self.ok("route", "add", "10.151.0.0/24", "161", instance=5152)
         self.ok("ilm", "add", "15100", "161", "swap", instance=5152)
         self.assertEqual(self.stats()["labels"], before["labels"])
+        # one of the SIDs, and one of the nexthops with segments and its route
+        self.ok("sid", "add", "fcbb:bb03:1:40::", "End.DT46", instance=5152)
+        self.ok("nexthop", "153", "seg", "fcbb:bb03:3:40::", instance=5152)
+        self.ok("route", "add", "10.154.0.0/24", "153", instance=5152)
+        open_ = self.stats()
+        self.assertEqual(open_["sids"], before["sids"])
+        self.assertEqual(open_["srv6_nexthop_adds"], before["srv6_nexthop_adds"])
 
         # the end: what it did not send goes, with the table nothing is in;
-        # a label counts as a route
+        # a label and a SID count as routes
         out = self.ok("resync", "end", instance=5152)
-        self.assertIn("removed 4 routes, 2 nexthops, 0 ports", out)
+        self.assertIn("removed 5 routes, 3 nexthops, 0 ports", out)
         after = self.stats()
+        self.assertEqual(after["sids"], before["sids"] - 1)
+        self.assertEqual(after["srv6_nexthops"], before["srv6_nexthops"] - 1)
+        sids = self.vapi.cli("show sr localsids")
+        self.assertIn("fcbb:bb03:1:40::/128", sids)
+        self.assertNotIn("fcbb:bb03:1:41::/128", sids)
+        policies = self.vapi.cli("show sr policies")
+        self.assertIn("fcbb:bb03:3:40::", policies)
+        self.assertNotIn("fcbb:bb03:4:40::", policies)
+        self.assertEqual(
+            self.segments("show ip fib 10.154.0.0/24"), ["fcbb:bb03:3:40::"]
+        )
         self.assertEqual(after["labels"], before["labels"] - 1)
         self.assertIn("15100:eos/21", self.vapi.cli("show mpls fib 15100"))
         self.assertNotIn("15101:", self.vapi.cli("show mpls fib 15101"))
@@ -390,7 +623,7 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["routes6"], before["routes6"] - 1)
         self.assertEqual(after["tables"], before["tables"] - 1)
         self.assertEqual(after["resync_open"], 0)
-        self.assertEqual(after["swept_routes"], before["swept_routes"] + 4)
+        self.assertEqual(after["swept_routes"], before["swept_routes"] + 5)
         self.assertIn("cradle", self.vapi.cli("show ip fib 10.151.0.0/24"))
         self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.152.0.0/24"))
         self.assertNotIn("cradle refs", self.vapi.cli("show ip6 fib 2001:db8:151::/64"))
@@ -404,6 +637,7 @@ class TestCradle(VppAsfTestCase):
 
         self.ok("route", "del", "10.151.0.0/24", instance=5152)
         self.ok("ilm", "del", "15100", instance=5152)
+        # the SID and the route through segments are left for the next test
 
     def test_z_new_client(self):
         """a client which knows no resync takes over: what was there goes"""
@@ -411,6 +645,10 @@ class TestCradle(VppAsfTestCase):
         # with a name, which stays.
         self.ok("nexthop", "141", "via", "10.255.0.41")
         self.ok("ilm", "add", "14100", "141", "swap")
+        self.ok("sid", "add", "fcbb:bb04:1:40::", "End.DT46", "table", "1410")
+        self.ok("nexthop", "143", "seg", "fcbb:bb04:3:40::")
+        self.ok("route", "add", "10.143.0.0/24", "143", "table", "1410")
+        self.assertIn("BSID:", self.vapi.cli("show sr policies"))
         before = self.stats()
         out = self.ok("load", "20000", "141", "batch", "1000")
         self.assertIn("added 20000 routes, 0 calls failed", out)
@@ -428,6 +666,11 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["routes4"], 0)
         self.assertEqual(after["labels"], 0)
         self.assertNotIn("14100:", self.vapi.cli("show mpls fib 14100"))
+        # the SIDs and the policies of the nexthops with segments as well
+        self.assertEqual(after["sids"], 0)
+        self.assertEqual(after["srv6_nexthops"], 0)
+        self.assertNotIn("Address:", self.vapi.cli("show sr localsids"))
+        self.assertNotIn("BSID:", self.vapi.cli("show sr policies"))
         self.assertEqual(after["nexthops"], 1)
         self.assertEqual(after["flushes"], before["flushes"] + 1)
         self.assertEqual(

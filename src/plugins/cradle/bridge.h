@@ -59,6 +59,9 @@ typedef enum
   CRADLE_OP_RESYNC_END,
   CRADLE_OP_ADD_ILM,
   CRADLE_OP_DEL_ILM,
+  CRADLE_OP_ADD_LOCAL_SID,
+  CRADLE_OP_DEL_LOCAL_SID,
+  CRADLE_OP_SET_SRV6_ENCAP_SOURCE,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -95,9 +98,8 @@ typedef struct
 #define CRADLE_NH_F_SRV6   (1 << 3)
 #define CRADLE_NH_F_GTP	   (1 << 4)
 
-/* What a nexthop asks for beyond a gateway, an interface and labels, and
-   which VPP does not do yet. */
-#define CRADLE_NH_ENCAP_SRV6  (1 << 1)
+/* What a nexthop asks for beyond a gateway, an interface, labels and
+   segments, and which VPP does not do yet. */
 #define CRADLE_NH_ENCAP_GTP   (1 << 2)
 #define CRADLE_NH_ENCAP_VXLAN (1 << 3)
 
@@ -114,6 +116,41 @@ typedef struct
 #define CRADLE_MPLS_OP_POP    2
 #define CRADLE_MPLS_OP_POP_L2 3 /* pop into a bridge domain */
 
+/* the most segments a nexthop puts on a packet */
+#define CRADLE_MAX_SEGS 16
+
+/* Nexthop.encap_mode, how the segments of a nexthop are put on a packet */
+#define CRADLE_SRV6_MODE_ENCAPS	    0 /* H.Encaps: an IPv6 header around the packet */
+#define CRADLE_SRV6_MODE_ENCAPS_RED 1 /* the same to VPP */
+#define CRADLE_SRV6_MODE_INSERT	    2 /* H.Insert: a routing header in an IPv6 packet */
+
+/* LocalSid.behavior, the SRV6_BH_* of the contract */
+#define CRADLE_SRV6_BH_END	     0
+#define CRADLE_SRV6_BH_END_X	     1
+#define CRADLE_SRV6_BH_END_DT4	     2
+#define CRADLE_SRV6_BH_END_DT6	     3
+#define CRADLE_SRV6_BH_END_DT46	     4
+#define CRADLE_SRV6_BH_END_B6	     5
+#define CRADLE_SRV6_BH_UN	     6
+#define CRADLE_SRV6_BH_UA	     7 /* End.X for a /128, no shift */
+#define CRADLE_SRV6_BH_UALIB	     8 /* shift, then the adjacency */
+#define CRADLE_SRV6_BH_END_DT2U	     9
+#define CRADLE_SRV6_BH_END_DT2M	     10
+#define CRADLE_SRV6_BH_END_M	     11
+#define CRADLE_SRV6_BH_END_REP	     12
+#define CRADLE_SRV6_BH_END_X_REP     13
+#define CRADLE_SRV6_BH_END_T	     14
+#define CRADLE_SRV6_BH_END_DX4	     15
+#define CRADLE_SRV6_BH_END_DX6	     16
+#define CRADLE_SRV6_BH_END_DX2	     17
+#define CRADLE_SRV6_BH_END_DX2V	     18
+#define CRADLE_SRV6_BH_END_REPLICATE 19
+
+/* LocalSid.flavors, the SRV6_FLAVOR_* of the contract */
+#define CRADLE_SRV6_FLAVOR_PSP (1 << 0)
+#define CRADLE_SRV6_FLAVOR_USP (1 << 1)
+#define CRADLE_SRV6_FLAVOR_USD (1 << 2)
+
 typedef struct
 {
   cradle_ip_t prefix;
@@ -126,28 +163,35 @@ typedef struct
 #define CRADLE_DUMP_IPV4    1
 #define CRADLE_DUMP_IPV6    2
 #define CRADLE_DUMP_MPLS    3
+#define CRADLE_DUMP_SRV6    4 /* the SIDs, then the nexthops with segments */
 #define CRADLE_DUMP_NEXTHOP 5
 
-/* One entry of a dump: a route or a label, with its nexthop if the client
-   asked for it and it has one, or a nexthop, or a group with its members. */
+/* One entry of a dump: a route, a label or a SID, with its nexthop if the
+   client asked for it and it has one, or a nexthop, or the segments of one,
+   or a group with its members. */
 typedef struct
 {
   uint8_t is_route;
   uint8_t is_ilm;
-  uint8_t has_nexthop; /* of a route or a label: the nexthop is filled in */
+  uint8_t is_sid;
+  uint8_t is_segs;     /* the segments of the nexthop id */
+  uint8_t has_nexthop; /* of a route, a label or a SID: the nexthop is filled in */
   uint8_t has_gateway;
   uint8_t n_labels;
-  cradle_ip_t prefix; /* of a route */
-  uint32_t table_id;  /* of a route, or which a label pops into */
-  uint32_t flags;     /* of a route, CRADLE_FIB_F_* */
+  uint8_t n_segs;
+  uint8_t srv6_mode;  /* of segments, CRADLE_SRV6_MODE_* */
+  cradle_ip_t prefix; /* of a route or of a SID */
+  uint32_t table_id;  /* of a route, or which a label or a SID pops into */
+  uint32_t flags;     /* of a route, CRADLE_FIB_F_*; of a SID, CRADLE_SRV6_FLAVOR_* */
   uint32_t label;     /* of a label */
-  uint32_t action;    /* of a label, CRADLE_MPLS_OP_* */
+  uint32_t action;    /* of a label, CRADLE_MPLS_OP_*; of a SID, CRADLE_SRV6_BH_* */
   uint32_t id;	      /* of the nexthop or of the group */
   cradle_ip_t gateway;
   uint32_t oif;	     /* the ifindex of Linux */
   uint32_t nh_flags; /* CRADLE_NH_F_* */
   uint32_t backup_id;
   uint32_t labels[CRADLE_MAX_LABELS]; /* of the nexthop, the outermost first */
+  uint8_t segs[CRADLE_MAX_SEGS][16];  /* of segments, the first to be visited first */
   uint32_t *members;		      /* of a group, allocated with malloc() */
   uint32_t n_members;
 } cradle_dump_entry_t;
@@ -203,7 +247,10 @@ typedef struct cradle_req
       uint8_t is_pipe; /* the labels get a TTL of their own, not that of the packet */
       uint8_t has_gateway;
       uint8_t is_ip6;
-      uint8_t encap; /* CRADLE_NH_ENCAP_* */
+      uint8_t encap;			 /* CRADLE_NH_ENCAP_* */
+      uint8_t n_segs;			 /* SRv6: the segments a packet is sent through */
+      uint8_t srv6_mode;		 /* CRADLE_SRV6_MODE_* */
+      uint8_t segs[CRADLE_MAX_SEGS][16]; /* the first to be visited first */
     } set_nexthop;
 
     struct
@@ -251,6 +298,32 @@ typedef struct cradle_req
     {
       uint32_t label;
     } del_ilm;
+
+    struct
+    {
+      cradle_ip_t sid;	   /* the address, or the prefix of a micro-SID */
+      uint32_t behavior;   /* CRADLE_SRV6_BH_* */
+      uint32_t flavors;	   /* CRADLE_SRV6_FLAVOR_* */
+      uint32_t table_id;   /* which the behaviours with a table look up in */
+      uint32_t oif_index;  /* the ifindex of Linux, of the behaviours with an adjacency */
+      uint32_t nexthop_id; /* the adjacency as a nexthop, 0 if nh6 is */
+      cradle_ip_t nh6;	   /* the neighbour of the adjacency, if has_nh6 */
+      uint8_t has_nh6;
+      uint8_t lb_bits; /* of a micro-SID: the block, */
+      uint8_t ln_bits; /* the node, */
+      uint8_t fun_bits;
+      uint8_t arg_bits;
+    } add_local_sid;
+
+    struct
+    {
+      cradle_ip_t sid;
+    } del_local_sid;
+
+    struct
+    {
+      cradle_ip_t addr;
+    } set_srv6_encap_source;
 
     struct
     {
