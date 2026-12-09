@@ -190,6 +190,39 @@ cradle_req_add_dump_entry (cradle_req_t *r)
   return e;
 }
 
+cradle_fdb_event_t *
+cradle_req_add_fdb_event (cradle_req_t *r)
+{
+  cradle_fdb_event_t *e;
+
+  if (r->watch_fdb.n_events == r->watch_fdb.n_alloc)
+    {
+      uint32_t n = r->watch_fdb.n_alloc ? 2 * r->watch_fdb.n_alloc : 64;
+
+      e = realloc (r->watch_fdb.events, n * sizeof (*e));
+      if (e == 0)
+	return 0;
+      r->watch_fdb.events = e;
+      r->watch_fdb.n_alloc = n;
+    }
+
+  e = r->watch_fdb.events + r->watch_fdb.n_events++;
+  memset (e, 0, sizeof (*e));
+  return e;
+}
+
+int
+cradle_req_is_cancelled (cradle_req_t *r)
+{
+  return __atomic_load_n (&r->watch_fdb.is_cancelled, __ATOMIC_ACQUIRE) != 0;
+}
+
+void
+cradle_req_cancel (cradle_req_t *r)
+{
+  __atomic_store_n (&r->watch_fdb.is_cancelled, 1, __ATOMIC_RELEASE);
+}
+
 int
 cradle_dump_entry_set_members (cradle_dump_entry_t *e, const uint32_t *members, uint32_t n)
 {
@@ -221,6 +254,11 @@ cradle_req_free_reply (cradle_req_t *r)
       free (r->dump.entries);
       r->dump.entries = 0;
       r->dump.n_entries = r->dump.n_alloc = 0;
+      break;
+    case CRADLE_OP_WATCH_FDB:
+      free (r->watch_fdb.events);
+      r->watch_fdb.events = 0;
+      r->watch_fdb.n_events = r->watch_fdb.n_alloc = 0;
       break;
     default:
       break;

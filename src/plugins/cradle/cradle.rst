@@ -8,12 +8,21 @@ VPP, so that a routing control plane which speaks that contract, zebra-rs,
 programs VPP without a daemon in between. The service is defined by
 ``proto/cradle.proto``.
 
-What the plugin executes is the routed part of the contract: ports as
-routed interfaces in a VRF, nexthops and their groups, IPv4 and IPv6 routes,
-MPLS labels, those a nexthop puts on a packet and those a packet comes
-with, the local SIDs of SRv6 and the segments a nexthop puts on a packet,
-neighbours, and the dump of what it was given. A call for anything else,
-bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
+What the plugin executes is the routed part of the contract and the bridged
+part of a PE which is the only one of its site:
+
+* ports as routed interfaces in a VRF, nexthops and their groups, IPv4 and
+  IPv6 routes, MPLS labels, those a nexthop puts on a packet and those a
+  packet comes with, the local SIDs of SRv6 and the segments a nexthop puts
+  on a packet, neighbours, and the dump of what it was given;
+* ports as interfaces of a bridge domain, and EVPN over VXLAN and over MPLS:
+  the addresses behind another PE, where the flooded frames go, what VPP
+  learned (``WatchFdb``), routing into an L3 VNI (symmetric IRB), and the
+  cross-connects of VPWS.
+
+A call for anything else answers ``UNIMPLEMENTED``: Ethernet segments, which
+is EVPN with more than one PE at a site, E-Tree, EVPN over SRv6, and the
+parts of the contract which are not those of a router.
 
 The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
 
@@ -65,6 +74,10 @@ The server listens on a Unix socket only, never on TCP.
 an address under it in the default table of VPP, see `SRv6`_. Nothing else
 may be routed there, and no router should be told of the prefix.
 
+``l2-mac-age`` is the time in minutes after which a bridge domain the plugin
+makes forgets an address it learned and no longer sees, 5 if it is not
+given and 255 at most. With 0 nothing is forgotten.
+
 The plugin works next to linux-cp and linux-nl, and needs this of them:
 
 .. code-block:: text
@@ -77,6 +90,15 @@ The plugin works next to linux-cp and linux-nl, and needs this of them:
    linux-nl { no-route-sync }
 
    statseg { size 1G }
+
+For EVPN over VXLAN the vxlan plugin has to be enabled as well. Without it
+a call which needs a VXLAN tunnel answers ``FAILED_PRECONDITION``:
+
+.. code-block:: text
+
+   plugins {
+     plugin vxlan_plugin.so { enable }
+   }
 
 * The contract names an interface as Linux does, by its name or its ifindex.
   The plugin finds the VPP interface through the pair linux-cp has for it. A
@@ -126,9 +148,10 @@ What the calls do
        interface alone the prefix is on that link. ``labels`` are put on
        the packets of a route which uses it, the first one outermost, see
        `Labels`_. With ``segs`` the packets are sent through those
-       segments instead, see `SRv6`_. A nexthop into a tunnel is kept as
-       well, and a route which uses it answers ``UNIMPLEMENTED``.
-       ``backup_id`` is kept and not used.
+       segments instead, see `SRv6`_. With ``vxlan_vtep``, ``vxlan_vni`` and
+       ``vxlan_rmac`` they are routed into an L3 VNI, see `Symmetric IRB`_.
+       A nexthop into a GTP-U tunnel is kept as well, and a route which uses
+       it answers ``UNIMPLEMENTED``. ``backup_id`` is kept and not used.
    * - ``SetNexthopGroup``
      - Kept by its id. The paths of its members are the paths of a route
        which uses it; a member which is there twice is one path of twice
@@ -149,8 +172,8 @@ What the calls do
      - What is done with a packet which comes with the label ``in_label``:
        swapped, popped and sent on, or popped and looked up, by the action
        and by what the nexthop ``nexthop_id`` has, see `Labels`_. A label
-       which is there is changed. ``UNIMPLEMENTED`` for a label which pops
-       into a bridge domain.
+       which is there is changed. A label which pops into a bridge domain
+       is that of an EVPN instance, see `EVPN over MPLS`_.
    * - ``DelIlm``
      - The label is removed. One which is not there is not an error.
    * - ``AddLocalSid``
@@ -166,8 +189,9 @@ What the calls do
    * - ``SetNeighbor4``, ``SetNeighbor6``
      - A neighbour of the interface, as linux-nl would have learnt it.
    * - ``SetPort``
-     - The interface is bound to the table ``vrf_id`` for both families,
-       see `Ports and VRFs`_. A bridged port answers ``UNIMPLEMENTED``.
+     - With ``l3`` the interface is bound to the table ``vrf_id`` for both
+       families, see `Ports and VRFs`_. Without it the interface becomes
+       one of the bridge domain ``vlan``, see `Bridge domains`_.
    * - ``DelPort``
      - The interface goes back to the default table. A port which was not
        set is not an error.
@@ -176,8 +200,35 @@ What the calls do
        nexthop of each if ``resolve`` is set, or the nexthops and groups.
        After the SIDs come the segments of the nexthops which have some.
        Routes are read back from the FIB in parts between which the main
-       loop runs, so the dump is not a snapshot. A dump of anything else
-       answers ``UNIMPLEMENTED``.
+       loop runs, so the dump is not a snapshot. The dump of the L2 table
+       is the addresses the client set and then those VPP learned.
+   * - ``SetL2Domain``
+     - Keeps the bridge domain ``vlan`` while it names a port. The ports of
+       a bridge domain are those ``SetPort`` put there.
+   * - ``AddFdbRemote``, ``DelFdbRemote``
+     - An address of a bridge domain is behind another VTEP, or behind
+       another PE under its label; or is there no more. See `EVPN over
+       VXLAN`_ and `EVPN over MPLS`_.
+   * - ``AddFdbLocal``
+     - An address of a bridge domain is at a port of it, without having
+       been learned there. ``DelFdbRemote`` removes it.
+   * - ``FlushFdb``
+     - What VPP learned is forgotten: at a port, in a bridge domain, or
+       everywhere.
+   * - ``SetVni``, ``DelVni``
+     - The VNI of a bridge domain, or with ``l3`` the VNI of a table, see
+       `Symmetric IRB`_.
+   * - ``SetVtepSource``
+     - The address VXLAN packets are sent from, one for each family.
+   * - ``AddReplSlot``, ``DelReplSlot``
+     - Another VTEP or PE the flooded frames of a bridge domain go to, or
+       go to no more.
+   * - ``WatchFdb``
+     - A stream of what VPP learns and forgets at the ports, which begins
+       with what it has learned by now.
+   * - ``AddXconnect``, ``DelXconnect``
+     - A port, or one VLAN of it, is a wire to one other PE, see
+       `Cross-connects`_.
    * - ``GetFibSummary``
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
@@ -271,7 +322,9 @@ action and from the nexthop:
        table ``vrf_table_id``. With ``ttl_uniform`` the packet gets the
        TTL of the label. The entry for the last label only.
    * - pop into a bridge domain (``MPLS_OP_POP_L2``)
-     - ``UNIMPLEMENTED``.
+     - The label of an EVPN instance. It is popped and the frame under it
+       is bridged in the bridge domain ``vrf_table_id``, see `EVPN over
+       MPLS`_. The nexthop is not used. The entry for the last label only.
 
 The contract has one label for a table and both families: the label of a
 VRF of an L3VPN serves its IPv4 and its IPv6 routes. An entry of the MPLS
@@ -426,6 +479,138 @@ What follows from that:
   segments, and a route through it is refused.
 * A label whose nexthop has segments answers ``UNIMPLEMENTED``.
 
+Bridge domains
+--------------
+
+A bridge domain of the contract is a bridge domain of VPP with the same id,
+which the plugin makes when a call first names it and deletes when nothing
+of the client is left in it. A port which ``SetPort`` puts in one is an
+interface of that bridge domain, and no longer routed. VPP learns the
+addresses behind it, forwards to them and floods, as it does without the
+plugin, and forgets an address after ``l2-mac-age``.
+
+``WatchFdb`` tells the client what VPP learned at the ports, which is what
+BGP advertises. VPP does not say when it learns an address, so while a
+client watches the plugin looks through the L2 FIB of VPP four times a
+second, less often when that would take more than a twentieth of the time,
+and compares it with what it found before. The stream begins with every
+address which is learned by now and goes on with what changes; nothing
+marks where the one ends and the other begins. A client which does not read
+65536 events in time is answered ``ABORTED`` and watches again.
+
+What is not at a port is at a remote: another VTEP, or another PE with its
+label. The plugin makes one tunnel of VPP for each remote of each bridge
+domain, with the first address or slot which names it, and deletes it with
+the last. The tunnel is an interface of the bridge domain like a port, but:
+
+* it is in split horizon group 1: a frame from one remote is not sent to
+  another;
+* nothing is learned at it. The addresses behind it are those of
+  ``AddFdbRemote``: entries of the L2 FIB which are not aged, and which move
+  to a port when VPP learns the address there, which is how the client
+  comes to know that a host moved;
+* it gets the flooded frames while ``AddReplSlot`` names it, and only then.
+
+``AddFdbLocal`` is such an entry at a port. A call which names an Ethernet
+segment (``esi``), a leaf of an E-Tree or a nexthop to reach the remote by
+answers ``UNIMPLEMENTED``, as does a remote which is a SID.
+
+The Linux bridge a port is in forwards nothing: no frame of the port gets
+to Linux. zebra-rs reads from it which bridge domain the port is in.
+
+EVPN over VXLAN
+---------------
+
+A VTEP is reached through a VXLAN tunnel of VPP, from the address of
+``SetVtepSource`` under the VNI ``SetVni`` gave the bridge domain. The
+client sends the calls in any order, so the plugin keeps what it was told,
+makes the tunnels once it has both, and makes them again when either
+changes.
+
+VPP takes a VXLAN packet only if it has a tunnel for its source and its
+VNI. Until a VTEP is named in a bridge domain its packets are not VPP's:
+they are IP packets to an address of this router, and go to Linux.
+
+EVPN over MPLS
+--------------
+
+A PE with its label is reached through an MPLS tunnel of VPP which carries
+frames, with one path: to the address of the PE by whatever route the
+default table has to it, under the label. No VNI and no address of this
+router is needed.
+
+VPP sends nothing which is labelled by a route which has no label, and the
+contract cannot say that a route has the implicit null label: zebra-rs
+gives the route to a PE which is a neighbour without labels. So the plugin
+takes a route of the default table to one address, through a gateway on an
+interface and without labels, to have that label. An IP packet goes as
+before, and a frame for that PE under the label of the instance alone. A PE
+which only a shorter prefix without labels leads to is not reached.
+
+What comes back comes under a label of this router, which ``AddIlm`` pops
+into the bridge domain. The label says nothing of the PE it came from, so
+the bridge domain has one more interface for the frames of all its labels:
+a loopback of VPP, in the group of the tunnels, at which nothing is learned
+and to which nothing is flooded. It is there while the bridge domain has a
+label.
+
+``DelReplSlot`` without a label removes the slots of that PE under every
+label, as zebra-rs withdraws them.
+
+Symmetric IRB
+-------------
+
+A nexthop with ``vxlan_vtep``, ``vxlan_vni`` and ``vxlan_rmac`` sends the
+packets of a route to the router at another VTEP, as Ethernet frames under
+the VNI of the VRF, and that router routes them again (RFC 9135).
+``SetVni`` with ``l3`` says which table the VNI belongs to and which
+Ethernet address this router has in it. VPP has no such nexthop, and has
+what one is made of:
+
+* For the VNI, a bridge domain which is the plugin's own, with an id the
+  client cannot name, from 16777215 down, in which nothing is learned or
+  flooded. Its one routed interface, a loopback of VPP, has the address of
+  this router and is in the table. A frame from a tunnel to that address is
+  routed there.
+* For the router at a VTEP, a VXLAN tunnel in that bridge domain, an entry
+  of the L2 FIB which puts the address of that router behind the tunnel,
+  and a neighbour of the loopback: the address of the VTEP has the Ethernet
+  address of that router. The neighbour makes no route in the table.
+* A route through the nexthop is a route through the loopback to the
+  address of the VTEP.
+
+The gateway and the interface of such a nexthop are not used: VPP looks the
+VTEP up itself. A label through such a nexthop is refused. A VNI is that of
+a bridge domain or that of a table, not both.
+
+Cross-connects
+--------------
+
+``AddXconnect`` makes a port a wire to a port of one other PE, which is
+EVPN VPWS (RFC 8214). In VPP the port is connected to a tunnel and the
+tunnel to the port (``set interface l2 xconnect``), and no address is
+looked at or learned:
+
+* to a VTEP, a VXLAN tunnel under ``remote_vni``. What comes back comes
+  under ``local_vni``. If that is another VNI, there is a second tunnel for
+  it, as a tunnel of VPP has one;
+* to a PE, an MPLS tunnel as above under ``remote_label``. What comes back
+  under ``local_label`` is given to that tunnel as if it had come in there.
+  The label is the cross-connect's from then on, whatever ``AddIlm`` said
+  of it before, and ``AddIlm`` takes it back likewise: zebra-rs gives out
+  its labels anew when it starts again.
+
+With ``vid`` the wire is one VLAN of the port. VPP has a sub-interface for
+that, which the plugin makes, or uses if it is there, and deletes with the
+cross-connect. The tag stays on the frame both ways. Each such service has
+a VNI or a label of its own, so ``dx2v_table`` is not needed and not read.
+linux-cp is kept from making a device of Linux for that sub-interface, as
+it otherwise does with ``lcp-auto-subint``.
+
+A port all of which is cross-connected cannot be in a bridge domain as
+well. A cross-connect goes with the interface of its port. One to a SID, or
+with a ``local_sid``, answers ``UNIMPLEMENTED``.
+
 Clients
 -------
 
@@ -444,25 +629,31 @@ client, by the first call with which it changes anything:
   hold, in any order and for as long as it takes to learn it, and then
   ``ResyncEnd``, at which the plugin removes what was not sent: routes,
   labels, local SIDs, nexthops and groups which nothing uses, the bindings
-  of ports, and the tables nothing is left in. A label which is sent again is changed
-  where it is, and forwards meanwhile, unless it becomes of another kind
-  in the table above. A route which is sent again by another
-  nexthop id is replaced as any route is. One which is not sent keeps the
-  paths it was added with, whatever its nexthop id means by now. A control
-  plane restarts this way without an interruption: pings through VPP lost
-  nothing while zebra-rs was killed and started again.
+  of ports, the tables nothing is left in, and of the bridged part the
+  addresses and slots, the VNIs, the address of this VTEP and the
+  cross-connects, with the tunnels and bridge domains nothing is left in.
+  A tunnel whose remote is named again stays as it is. A label which is
+  sent again is changed where it is, and forwards meanwhile, unless it
+  becomes of another kind in the table above. A route which is sent again
+  by another nexthop id is replaced as any route is. One which is not sent
+  keeps the paths it was added with, whatever its nexthop id means by now.
+  A control plane restarts this way without an interruption: pings through
+  VPP lost nothing while zebra-rs was killed and started again.
 
 any other call
   Everything is removed before the call is executed: the routes, the
   labels, the local SIDs, the nexthops and groups with the policies of
-  their segments, the bindings of the ports, and the tables. The source
-  of ``SetSrv6EncapSource`` is forgotten. That is
+  their segments, the bindings of the ports, the tables, and the bridge
+  domains with their tunnels, the L3 VNIs and the cross-connects. The
+  sources of ``SetSrv6EncapSource`` and ``SetVtepSource`` are forgotten,
+  and what VPP learned with the bridge domains. That is
   what a client gets which does not know of resyncs, and one which wants
   to start from nothing.
 
-A call which only reads, ``GetStats``, ``GetFibSummary``, ``Dump`` and
-``GetCapabilities``, decides nothing and makes no client: a control plane
-probes the plugin and asks what it can do before it takes it over. Calls
+A call which only reads, ``GetStats``, ``GetFibSummary``, ``Dump``,
+``WatchFdb`` and ``GetCapabilities``, decides nothing and makes no client: a
+control plane probes the plugin and asks what it can do before it takes it
+over. Calls
 without the metadata belong to whichever client is there, and remove
 nothing.
 
@@ -566,6 +757,11 @@ Showing the state
    nexthops:      3, 0 groups
                   1 with segments, 0 failed, sent from fcbb:bbbb:1::
    ports:         0, 1 tables, 0 moves of an interface
+   bridging:      2 bridge domains, 2 ports, 2 remotes
+                  6 tunnels, 6 made, 0 removed, 0 failed
+                  2 addresses set, 2 added, 0 deleted, 0 not there, 0 failed
+                  1 addresses learned, 1 learned, 0 aged, 1 watchers, 212 scans
+   xconnects:     2, 2 set, 0 deleted, 0 not there, 0 failed
    neighbours:    6 set
    flushes:       0, 0 routes removed
    resyncs:       1, 0 routes removed, one is open
@@ -587,6 +783,22 @@ Showing the state
    table 0: ip4 fib 0, ip6 fib 0
    table 1: ip4 fib 1, ip6 fib 2
 
+   vpp# show cradle l2
+   VTEP source 192.168.1.1
+   bridge domain 100: index 1 of VPP, VNI 100, 1 ports, 0 named, 1 remotes, 1 addresses set
+     VTEP 192.168.1.2: vxlan_tunnel0, 1 addresses, a slot, flooded to
+   bridge domain 200: index 2 of VPP, 1 ports, 0 named, 1 remotes, 1 addresses set, 1 labels at loop0
+     PE 192.168.1.3 label 24000: mpls-tunnel0, 1 addresses, a slot, flooded to
+   L3 VNI 5000: loop1, bridge domain 16777215 of VPP, table 1, this router 02:00:00:00:01:ff
+     VTEP 192.168.1.2: vxlan_tunnel1, the router 02:00:00:00:02:ff, 1 nexthops
+   cross-connect e2: to VTEP 192.168.1.2 VNI 100, vxlan_tunnel2, back under VNI 5001 at vxlan_tunnel3
+   cross-connect e2 VLAN 30: to PE 192.168.1.3 label 24001, mpls-tunnel1, back under label 24002
+
+   vpp# show cradle fdb
+   bridge domain 100: 00:00:5e:00:53:01 learned at tap1
+   bridge domain 100: 00:00:5e:00:53:02 at VTEP 192.168.1.2
+   bridge domain 200: 00:00:5e:00:53:03 at PE 192.168.1.3 label 24000
+
 A call is ``failed`` when the main thread refused it, ``invalid`` when an
 argument could not be read, which is answered without the main thread, and
 ``refused`` when VPP was stopping. The routes themselves are in ``show ip
@@ -597,9 +809,17 @@ about segments once a nexthop had some or a source was set. The SIDs are in
 ``show sr localsids`` and the nexthops with segments in ``show sr
 policies``.
 
+The lines about bridging and about cross-connects are there once there was
+something of either. The tunnels are all the plugin made: those of the
+bridge domains, of the L3 VNIs and of the cross-connects. What VPP has of
+them is in ``show bridge-domain``, ``show l2fib``, ``show vxlan tunnel``,
+``show mpls tunnel`` and ``show mode``. What ``show cradle fdb`` lists as
+learned is what the plugin found when it last looked, which it does while
+a client watches.
+
 ``flushes`` counts the times everything was removed for a new client, and
 ``resyncs`` the begins of a resync, with the routes each way took away; a
-label and a SID count as routes there.
+label, a SID and a cross-connect count as routes there.
 
 ``GetStats`` returns the same counters. It is the call which zebra-rs probes
 an engine with.
@@ -633,6 +853,19 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock route add 10.1.2.0/24 4 table 100
    $ cradle_test_client /run/vpp/cradle.sock dump srv6
    $ cradle_test_client /run/vpp/cradle.sock port set e1 100
+   $ cradle_test_client /run/vpp/cradle.sock port bridge e1 100
+   $ cradle_test_client /run/vpp/cradle.sock vtep 192.168.1.1
+   $ cradle_test_client /run/vpp/cradle.sock vni set 100 100
+   $ cradle_test_client /run/vpp/cradle.sock fdb add 00:00:5e:00:53:02 100 vtep 192.168.1.2
+   $ cradle_test_client /run/vpp/cradle.sock slot add 100 vtep 192.168.1.2
+   $ cradle_test_client /run/vpp/cradle.sock ilm add 24000 3 pop-l2 table 200
+   $ cradle_test_client /run/vpp/cradle.sock fdb add 00:00:5e:00:53:03 200 pe 192.168.1.3 label 24000
+   $ cradle_test_client /run/vpp/cradle.sock watch 10 5
+   $ cradle_test_client /run/vpp/cradle.sock dump l2
+   $ cradle_test_client /run/vpp/cradle.sock vni l3 5000 100 02:00:00:00:01:ff
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 7 vtep 192.168.1.2 vni 5000 rmac 02:00:00:00:02:ff
+   $ cradle_test_client /run/vpp/cradle.sock xc add e2 vtep 192.168.1.2 vni 100 local 5001
+   $ cradle_test_client /run/vpp/cradle.sock xc add e2 pe 192.168.1.3 label 24001 local 24002 vid 30
    $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
    $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
    $ cradle_test_client /run/vpp/cradle.sock capabilities
@@ -649,15 +882,30 @@ commands.
 
 ``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
 the server, routes, groups, tables, the labels of a nexthop and each kind
-of incoming label, the local SIDs, the nexthops with segments, the
-refusals, the capabilities, a resync and a new client which knows of none.
+of incoming label, the local SIDs, the nexthops with segments, the bridge
+domains with their remotes over VXLAN and over MPLS, the L3 VNIs, the
+refusals, the capabilities, resyncs and a new client which knows of none.
 There is no linux-cp in it, so its nexthops are gateways without an
-interface, it has no SID to a neighbour, and no packet goes through it.
-Ports, interfaces and forwarding are tested with zebra-rs as the client, by
-the features ``vpp_cradle``, ``vpp_vrf_cradle``, ``vpp_l3vpn_mpls`` and
-``vpp_l3vpn_srv6`` of its BDD suite; the last two are an L3VPN over three
-VPP routers, with packets of both families under one label of a VRF, and
-to one SID of a VRF.
+interface, it has no SID to a neighbour, no port and so no cross-connect,
+and no packet goes through it. Ports, interfaces and forwarding are tested
+with zebra-rs as the client, by features of its BDD suite:
+
+* ``vpp_cradle`` and ``vpp_vrf_cradle``: routes, and ports in a VRF;
+* ``vpp_l3vpn_mpls`` and ``vpp_l3vpn_srv6``: an L3VPN over three VPP
+  routers, with packets of both families under one label of a VRF, and to
+  one SID of a VRF;
+* ``vpp_evpn_vxlan``: two PEs which bridge over VXLAN, with what VPP learns
+  advertised, forgotten and moved;
+* ``vpp_evpn_vxlan_irb``: two PEs which route between their VRFs through an
+  L3 VNI;
+* ``vpp_evpn_mpls``: three PEs in a line which bridge over MPLS, the
+  neighbour under one label and the PE behind it under two;
+* ``vpp_vpws_vxlan`` and ``vpp_vpws_mpls``: a port and one VLAN of it as two
+  wires between two PEs, over VXLAN with a VNI which differs between the
+  ends, and over MPLS through a router which is no PE.
+
+The EVPN and VPWS features also kill zebra-rs and start it again, and check
+that VPP kept its tunnels through the resync.
 
 The proto
 ---------

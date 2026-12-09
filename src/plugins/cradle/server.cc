@@ -273,6 +273,46 @@ private:
   cradle::v1::DumpEntry entry_;
 };
 
+/* WatchFdb. It is written in parts as a dump is, and has no last part: when
+   a part is written the request goes back to the main thread, which keeps it
+   until it has more to say. The call ends when the client goes. grpc++ says
+   so here, while the main thread may hold the request: that is told with a
+   flag, which it reads when it next looks, and it then answers the request
+   with a status for the last time. So the main thread sees every end, and
+   knows whether anybody watches. */
+class WatchFdbCall final : public grpc::ServerWriteReactor<cradle::v1::FdbEvent>, public Pending
+{
+public:
+  WatchFdbCall (Server *server, grpc::CallbackServerContext *ctx)
+      : Pending (ctx, CRADLE_OP_WATCH_FDB), server_ (server)
+  {
+  }
+
+  void Answered () override;
+
+  void
+  Refused () override
+  {
+    Finish (Unavailable ());
+  }
+
+  void OnWriteDone (bool ok) override;
+  void OnDone () override;
+  void
+  OnCancel () override
+  {
+    cradle_req_cancel (&req);
+  }
+
+private:
+  void WriteNext ();
+  void GiveBack ();
+
+  Server *server_;
+  uint32_t next_ = 0; /* the event of the part which is written next */
+  cradle::v1::FdbEvent event_;
+};
+
 /* The RPCs which are not overridden here answer UNIMPLEMENTED, that is what
    the generated base class does. */
 class Service final : public Cradle::CallbackService
@@ -303,6 +343,20 @@ public:
   Unary *AddLocalSid (Ctx *, const cradle::v1::LocalSid *, Empty *) override;
   Unary *DelLocalSid (Ctx *, const cradle::v1::LocalSidDel *, Empty *) override;
   Unary *SetSrv6EncapSource (Ctx *, const cradle::v1::Srv6EncapSource *, Empty *) override;
+  Unary *SetL2Domain (Ctx *, const cradle::v1::L2Domain *, Empty *) override;
+  Unary *AddFdbLocal (Ctx *, const cradle::v1::FdbLocal *, Empty *) override;
+  Unary *AddFdbRemote (Ctx *, const cradle::v1::FdbRemote *, Empty *) override;
+  Unary *DelFdbRemote (Ctx *, const cradle::v1::FdbRemoteDel *, Empty *) override;
+  Unary *FlushFdb (Ctx *, const cradle::v1::FdbFlush *, Empty *) override;
+  Unary *SetVni (Ctx *, const cradle::v1::Vni *, Empty *) override;
+  Unary *DelVni (Ctx *, const cradle::v1::VniDel *, Empty *) override;
+  Unary *SetVtepSource (Ctx *, const cradle::v1::VtepSource *, Empty *) override;
+  Unary *AddReplSlot (Ctx *, const cradle::v1::ReplSlot *, Empty *) override;
+  Unary *DelReplSlot (Ctx *, const cradle::v1::ReplSlot *, Empty *) override;
+  Unary *AddXconnect (Ctx *, const cradle::v1::Xconnect *, Empty *) override;
+  Unary *DelXconnect (Ctx *, const cradle::v1::XconnectDel *, Empty *) override;
+  grpc::ServerWriteReactor<cradle::v1::FdbEvent> *
+  WatchFdb (Ctx *, const cradle::v1::WatchFdbRequest *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
 							 const cradle::v1::DumpRequest *) override;
   Unary *GetCapabilities (Ctx *, const cradle::v1::CapabilitiesRequest *,
@@ -317,6 +371,7 @@ private:
   Unary *Reject (Ctx *ctx, const std::string &what);
 
   template <typename Neighbor> Unary *SetNeighbor (Ctx *ctx, const Neighbor *request, bool is_ip6);
+  Unary *ReplSlot (Ctx *ctx, const cradle::v1::ReplSlot *request, cradle_op_t op);
 
   Server *server_;
 };
@@ -529,6 +584,61 @@ ParseMac (const std::string &s, uint8_t *mac)
   return true;
 }
 
+std::string
+FormatMac (const uint8_t *mac)
+{
+  char buf[18];
+
+  snprintf (buf, sizeof (buf), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
+	    mac[4], mac[5]);
+  return buf;
+}
+
+/* an address of either family */
+bool
+ParseAnyAddr (const std::string &s, cradle_ip_t *ip)
+{
+  return ParseAddr (s, s.find (':') != std::string::npos, ip);
+}
+
+/* Where an address of a bridge domain is, or where a slot floods to: the
+   contract has a field for each kind of remote, and one of them is set. */
+bool
+ParseRemote (const std::string &sid, const std::string &vtep, const std::string &pe, uint32_t label,
+	     cradle_l2_remote_addr_t *ra, std::string *error)
+{
+  const std::string *addr = &vtep;
+
+  memset (ra, 0, sizeof (*ra));
+
+  if (sid.empty () + vtep.empty () + pe.empty () != 2)
+    {
+      *error = "one of remote_sid, remote_vtep and remote_pe names the remote";
+      return false;
+    }
+
+  ra->kind = CRADLE_L2_REMOTE_VTEP;
+  if (!sid.empty ())
+    {
+      ra->kind = CRADLE_L2_REMOTE_SID;
+      addr = &sid;
+    }
+  else if (!pe.empty ())
+    {
+      ra->kind = CRADLE_L2_REMOTE_PE;
+      ra->label = label;
+      addr = &pe;
+    }
+
+  if (!ParseAnyAddr (*addr, &ra->addr))
+    {
+      *error = "remote '" + *addr + "' is not an address";
+      return false;
+    }
+
+  return true;
+}
+
 /* false if the name is longer than a name of Linux can be */
 bool
 CopyName (const std::string &s, char *name)
@@ -696,7 +806,19 @@ Service::SetNexthop (Ctx *ctx, const cradle::v1::Nexthop *request, Empty *)
   if (!request->gtp_dst ().empty ())
     nh.encap |= CRADLE_NH_ENCAP_GTP;
   if (!request->vxlan_vtep ().empty ())
-    nh.encap |= CRADLE_NH_ENCAP_VXLAN;
+    {
+      if (nh.n_labels || nh.n_segs || nh.encap)
+	return Reject (ctx, id + ": a VXLAN tunnel, and labels, segments or another tunnel");
+      if (!ParseAnyAddr (request->vxlan_vtep (), &nh.vxlan_vtep))
+	return Reject (ctx, id + ": '" + request->vxlan_vtep () + "' is not the address of a VTEP");
+      if (request->vxlan_l3vni () == 0 || request->vxlan_l3vni () > 0xffffff)
+	return Reject (ctx, id + ": " + std::to_string (request->vxlan_l3vni ()) + " is not a VNI");
+      if (!ParseMac (request->vxlan_rmac (), nh.vxlan_rmac) || (nh.vxlan_rmac[0] & 1))
+	return Reject (ctx, id + ": '" + request->vxlan_rmac () +
+			      "' is not the address of the router at the VTEP");
+      nh.vxlan_vni = request->vxlan_l3vni ();
+      nh.has_vxlan = 1;
+    }
 
   server_->Submit (c.get ());
   return c.release ();
@@ -946,6 +1068,292 @@ Service::SetSrv6EncapSource (Ctx *ctx, const cradle::v1::Srv6EncapSource *reques
   return c.release ();
 }
 
+grpc::ServerUnaryReactor *
+Service::SetL2Domain (Ctx *ctx, const cradle::v1::L2Domain *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_SET_L2_DOMAIN);
+
+  c->req.set_l2_domain.bd = request->vlan ();
+  c->req.set_l2_domain.n_members = request->members_size ();
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::AddFdbLocal (Ctx *ctx, const cradle::v1::FdbLocal *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_FDB_LOCAL));
+
+  if (!ParseMac (request->mac (), c->req.add_fdb_local.mac))
+    return Reject (ctx, "MAC '" + request->mac () + "' is not an Ethernet address");
+  if (request->port ().empty () || !CopyName (request->port (), c->req.add_fdb_local.port))
+    return Reject (ctx, "port '" + request->port () + "': not the name of an interface");
+
+  c->req.add_fdb_local.bd = request->bd ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::AddFdbRemote (Ctx *ctx, const cradle::v1::FdbRemote *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_FDB_REMOTE));
+  cradle_l2_remote_addr_t *ra = &c->req.add_fdb_remote.remote;
+  std::string error;
+
+  if (!ParseMac (request->mac (), c->req.add_fdb_remote.mac))
+    return Reject (ctx, "MAC '" + request->mac () + "' is not an Ethernet address");
+  if (!ParseRemote (request->remote_sid (), request->remote_vtep (), request->remote_pe (),
+		    request->remote_label (), ra, &error))
+    return Reject (ctx, error);
+
+  c->req.add_fdb_remote.bd = request->bd ();
+  if (!request->esi ().empty ())
+    ra->asks |= CRADLE_L2_ASKS_ESI;
+  if (request->etree_leaf ())
+    ra->asks |= CRADLE_L2_ASKS_ETREE;
+  if (request->nexthop_id ())
+    ra->asks |= CRADLE_L2_ASKS_NEXTHOP;
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelFdbRemote (Ctx *ctx, const cradle::v1::FdbRemoteDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_FDB_REMOTE));
+
+  if (!ParseMac (request->mac (), c->req.del_fdb_remote.mac))
+    return Reject (ctx, "MAC '" + request->mac () + "' is not an Ethernet address");
+
+  c->req.del_fdb_remote.bd = request->bd ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::FlushFdb (Ctx *ctx, const cradle::v1::FdbFlush *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_FLUSH_FDB));
+
+  if (!CopyName (request->port (), c->req.flush_fdb.port))
+    return Reject (ctx, "port '" + request->port () + "': not the name of an interface");
+
+  c->req.flush_fdb.bd = request->vlan ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetVni (Ctx *ctx, const cradle::v1::Vni *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_VNI));
+
+  c->req.set_vni.vni = request->vni ();
+  c->req.set_vni.bd = request->vlan ();
+  c->req.set_vni.is_l3 = request->l3 ();
+  c->req.set_vni.table_id = request->vrf ();
+  if (!request->rmac ().empty () && !ParseMac (request->rmac (), c->req.set_vni.rmac))
+    return Reject (ctx, "MAC '" + request->rmac () + "' is not an Ethernet address");
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelVni (Ctx *ctx, const cradle::v1::VniDel *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_DEL_VNI);
+
+  c->req.del_vni.vni = request->vni ();
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::SetVtepSource (Ctx *ctx, const cradle::v1::VtepSource *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_VTEP_SOURCE));
+
+  if (!ParseAnyAddr (request->addr (), &c->req.set_vtep_source.addr))
+    return Reject (ctx, "source '" + request->addr () + "' is not an address");
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::ReplSlot (Ctx *ctx, const cradle::v1::ReplSlot *request, cradle_op_t op)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, op));
+  cradle_l2_remote_addr_t *ra = &c->req.repl_slot.remote;
+  std::string error;
+
+  if (!ParseRemote (request->remote_sid (), request->remote_vtep (), request->remote_pe (),
+		    request->remote_label (), ra, &error))
+    return Reject (ctx, error);
+
+  c->req.repl_slot.bd = request->bd ();
+  if (!request->esi ().empty () || request->esi_label ())
+    ra->asks |= CRADLE_L2_ASKS_ESI;
+  if (request->etree_leaf_label () || !request->etree_leaf_sid ().empty ())
+    ra->asks |= CRADLE_L2_ASKS_ETREE;
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::AddReplSlot (Ctx *ctx, const cradle::v1::ReplSlot *request, Empty *)
+{
+  return ReplSlot (ctx, request, CRADLE_OP_ADD_REPL_SLOT);
+}
+
+grpc::ServerUnaryReactor *
+Service::DelReplSlot (Ctx *ctx, const cradle::v1::ReplSlot *request, Empty *)
+{
+  return ReplSlot (ctx, request, CRADLE_OP_DEL_REPL_SLOT);
+}
+
+/* The port is named, or is the interface of Linux with the index. */
+grpc::ServerUnaryReactor *
+Service::AddXconnect (Ctx *ctx, const cradle::v1::Xconnect *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_XCONNECT));
+  std::string error;
+
+  if (!CopyName (request->port (), c->req.add_xconnect.port) ||
+      (request->port ().empty () && request->port_index () == 0))
+    return Reject (ctx, "port '" + request->port () + "': not the name of an interface");
+  if (!ParseRemote (request->remote_sid (), request->remote_vtep (), request->remote_pe (),
+		    request->remote_label (), &c->req.add_xconnect.remote, &error))
+    return Reject (ctx, error);
+  if ((request->local_vni () != 0) + (request->local_label () != 0) +
+	!request->local_sid ().empty () >
+      1)
+    return Reject (ctx, "at most one of local_sid, local_vni and local_label is what comes back");
+
+  c->req.add_xconnect.port_index = request->port_index ();
+  c->req.add_xconnect.remote_vni = request->remote_vni ();
+  c->req.add_xconnect.local_vni = request->local_vni ();
+  c->req.add_xconnect.local_label = request->local_label ();
+  c->req.add_xconnect.vid = request->vid ();
+  c->req.add_xconnect.has_local_sid = !request->local_sid ().empty ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelXconnect (Ctx *ctx, const cradle::v1::XconnectDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_XCONNECT));
+
+  if (!CopyName (request->port (), c->req.del_xconnect.port) ||
+      (request->port ().empty () && request->port_index () == 0))
+    return Reject (ctx, "port '" + request->port () + "': not the name of an interface");
+
+  c->req.del_xconnect.port_index = request->port_index ();
+  c->req.del_xconnect.vid = request->vid ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerWriteReactor<cradle::v1::FdbEvent> *
+Service::WatchFdb (Ctx *ctx, const cradle::v1::WatchFdbRequest *)
+{
+  WatchFdbCall *c = new WatchFdbCall (server_, ctx);
+
+  server_->Submit (c);
+  return c;
+}
+
+/* Nothing of the call may be touched after Finish(): OnDone() deletes it, on
+   another thread. */
+void
+WatchFdbCall::Answered ()
+{
+  if (req.status != CRADLE_STATUS_OK)
+    {
+      Finish (grpc::Status (static_cast<grpc::StatusCode> (req.status), req.error));
+      return;
+    }
+
+  next_ = 0;
+  server_->WriterBegin ();
+  WriteNext ();
+}
+
+/* The request goes back to the main thread: for the next events, or, with
+   the flag set, to be ended there. */
+void
+WatchFdbCall::GiveBack ()
+{
+  cradle_req_free_reply (&req);
+  if (!server_->WriterResubmit (this))
+    Finish (Unavailable ());
+}
+
+void
+WatchFdbCall::WriteNext ()
+{
+  if (next_ < req.watch_fdb.n_events)
+    {
+      const cradle_fdb_event_t &e = req.watch_fdb.events[next_++];
+
+      try
+	{
+	  event_.Clear ();
+	  event_.set_mac (FormatMac (e.mac));
+	  event_.set_bd (e.bd);
+	  event_.set_event (e.event);
+	  event_.set_port (e.port);
+	}
+      catch (...)
+	{
+	  cradle_req_cancel (&req);
+	  GiveBack ();
+	  return;
+	}
+
+      StartWrite (&event_);
+      return;
+    }
+
+  GiveBack ();
+}
+
+void
+WatchFdbCall::OnWriteDone (bool ok)
+{
+  /* the client is gone */
+  if (!ok)
+    {
+      cradle_req_cancel (&req);
+      GiveBack ();
+      return;
+    }
+
+  WriteNext ();
+}
+
+void
+WatchFdbCall::OnDone ()
+{
+  Server *server = server_;
+
+  cradle_req_free_reply (&req);
+  delete this;
+  server->Done ();
+}
+
 grpc::ServerWriteReactor<cradle::v1::DumpEntry> *
 Service::Dump (Ctx *ctx, const cradle::v1::DumpRequest *request)
 {
@@ -983,6 +1391,8 @@ MplsOpName (uint32_t action)
       return "pop_l3";
     case CRADLE_MPLS_OP_POP:
       return "pop";
+    case CRADLE_MPLS_OP_POP_L2:
+      return "pop_l2";
     }
   return "unknown";
 }
@@ -1052,6 +1462,21 @@ FillDumpEntry (const cradle_dump_entry_t &e, cradle::v1::DumpEntry *entry)
       f->set_flags (e.flags);
       if (e.has_nexthop)
 	FillNexthop (e, f->mutable_nh ());
+      return;
+    }
+
+  if (e.is_fdb)
+    {
+      cradle::v1::FdbDumpEntry *f = entry->mutable_fdb ();
+
+      f->set_mac (FormatMac (e.mac));
+      f->set_vlan (e.table_id);
+      f->set_oif (e.oif);
+      f->set_flags (e.flags);
+      /* the field is named for the SID of an address behind SRv6, and is
+	 where the engines say the VTEP or the PE of any other remote */
+      if (e.has_gateway)
+	f->set_remote_sid (FormatAddr (e.gateway));
       return;
     }
 

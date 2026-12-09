@@ -7,13 +7,18 @@ features:
   - Routed ports, bound to the table of their VRF with their addresses
   - Neighbours
   - MPLS labels on a nexthop, pipe or uniform TTL
-  - Incoming MPLS labels (AddIlm, DelIlm), swapped, popped at the penultimate hop, or popped into a table for IPv4 and IPv6 alike
+  - Incoming MPLS labels (AddIlm, DelIlm), swapped, popped at the penultimate hop, popped into a table for IPv4 and IPv6 alike, or popped into a bridge domain
   - SRv6 local SIDs (AddLocalSid, DelLocalSid) as local SIDs of VPP, with End.DT46 as a behaviour of the plugin
   - SRv6 segments on a nexthop, as an SR policy of VPP, encapsulated or inserted; SetSrv6EncapSource
-  - Dump of routes, labels, SIDs and nexthops, GetFibSummary, GetStats
+  - Bridged ports and bridge domains (SetPort, SetL2Domain), with what VPP learns streamed to the client (WatchFdb, FlushFdb)
+  - EVPN over VXLAN, one VXLAN tunnel for each remote VTEP of a bridge domain (SetVni, SetVtepSource, AddFdbRemote, AddFdbLocal, AddReplSlot)
+  - EVPN over MPLS, single-homed, one L2 MPLS tunnel for each remote PE and label of a bridge domain
+  - Symmetric IRB, a nexthop which routes into an L3 VNI of a VRF
+  - EVPN VPWS (AddXconnect, DelXconnect) over VXLAN and over MPLS, of a port or of one VLAN of it
+  - Dump of routes, labels, SIDs, nexthops and bridged addresses, GetFibSummary, GetStats
   - GetCapabilities
   - A restarted client takes over what the last one programmed and removes what it did not send again (ResyncBegin, ResyncEnd), or starts from nothing
-  - The other RPCs answer UNIMPLEMENTED
-description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++, so that zebra-rs programs the FIB of VPP without a daemon in between. The calls are handed to the main thread and executed there in slices. Interfaces are those of Linux, found through linux-cp; linux-nl runs next to it with no-route-sync."
+  - The other RPCs answer UNIMPLEMENTED, among them Ethernet segments (EVPN multihoming), E-Tree and EVPN over SRv6
+description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++, so that zebra-rs programs the FIB and the bridge domains of VPP without a daemon in between. The calls are handed to the main thread and executed there in slices. Interfaces are those of Linux, found through linux-cp; linux-nl runs next to it with no-route-sync. EVPN over VXLAN needs the vxlan plugin."
 state: experimental
 properties: [CLI]

@@ -41,8 +41,25 @@ usage ()
     "unimplemented                            expects UNIMPLEMENTED from an RPC VPP does not have\n"
     "bench <calls> <threads>                  GetStats <calls> times from <threads> threads\n"
     "port set <name> <table> | port del <name>\n"
+    "port bridge <name> <bd>                  the port is one of the bridge domain\n"
+    "domain <bd> [<port>]...                  SetL2Domain, without ports it is deleted\n"
+    "vni set <vni> <bd> | vni del <vni>       the VNI of a bridge domain\n"
+    "vni l3 <vni> <table> <mac>               an L3 VNI\n"
+    "vtep <address>                           SetVtepSource\n"
+    "fdb add <mac> <bd> vtep|pe|sid <address> [label <n>] [esi <esi>] [leaf] [nexthop <id>]\n"
+    "fdb local <mac> <bd> <port>\n"
+    "fdb del <mac> <bd>\n"
+    "fdb flush [port <name>] [bd <bd>]        what was learned is forgotten\n"
+    "slot add|del <bd> vtep|pe|sid <address> [label <n>] [esi <esi>]\n"
+    "xc add <port> vtep <address> vni <n> | pe <address> label <n> | sid <address>\n"
+    "       [local <vni, label or SID>] [vid <n>]\n"
+    "xc del <port> [vid <n>]                  a cross-connect, of the port and one other PE\n"
+    "watch [<events>] [<seconds>]             WatchFdb: prints what is learned and aged until\n"
+    "                                         so many events came, or for so long, 2 s if\n"
+    "                                         nothing is said\n"
     "nexthop <id> [via <address>] [ifindex <n>] [dev <name>] [label <n>]... [ttl pipe|uniform]\n"
     "           [seg <address>]... [mode encaps|insert] [gtp <address>]\n"
+    "           [vtep <address> vni <n> rmac <mac>]\n"
     "                                         the labels the outermost first; their TTL is that\n"
     "                                         of the packet (uniform) unless pipe is said; the\n"
     "                                         segments the first to be visited first\n"
@@ -57,7 +74,7 @@ usage ()
     "route add <prefix> <id> [table <id>] [group]\n"
     "route del <prefix> [table <id>]\n"
     "neighbor <address> <mac> ifindex <n>\n"
-    "dump ipv4|ipv6|mpls|srv6|nexthop [table <id>] [resolve] [count]\n"
+    "dump l2|ipv4|ipv6|mpls|srv6|nexthop [table <id>] [resolve] [count]\n"
     "load <count> <id> [batch <n>] [table <id>] [del]\n"
     "                                         adds, or deletes, <count> prefixes of 24 bits from\n"
     "                                         1.0.0.0 on, one call at a time or <n> in a call,\n"
@@ -217,6 +234,15 @@ port (Cradle::Stub *stub, const std::vector<std::string> &args)
       return report ("SetPort", stub->SetPort (&ctx, req, &reply));
     }
 
+  if (args.size () == 3 && args[0] == "bridge")
+    {
+      cradle::v1::Port req;
+
+      req.set_name (args[1]);
+      req.set_vlan (strtoul (args[2].c_str (), nullptr, 0));
+      return report ("SetPort", stub->SetPort (&ctx, req, &reply));
+    }
+
   if (args.size () == 2 && args[0] == "del")
     {
       cradle::v1::PortDel req;
@@ -226,6 +252,305 @@ port (Cradle::Stub *stub, const std::vector<std::string> &args)
     }
 
   return usage ();
+}
+
+static int
+domain (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+  cradle::v1::L2Domain req;
+
+  if (args.empty ())
+    return usage ();
+
+  req.set_vlan (strtoul (args[0].c_str (), nullptr, 0));
+  for (size_t i = 1; i < args.size (); i++)
+    req.add_members (args[i]);
+
+  set_deadline (&ctx);
+  return report ("SetL2Domain", stub->SetL2Domain (&ctx, req, &reply));
+}
+
+static int
+vni (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () == 3 && args[0] == "set")
+    {
+      cradle::v1::Vni req;
+
+      req.set_vni (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_vlan (strtoul (args[2].c_str (), nullptr, 0));
+      return report ("SetVni", stub->SetVni (&ctx, req, &reply));
+    }
+
+  if (args.size () == 4 && args[0] == "l3")
+    {
+      cradle::v1::Vni req;
+
+      req.set_vni (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_l3 (true);
+      req.set_vrf (strtoul (args[2].c_str (), nullptr, 0));
+      req.set_rmac (args[3]);
+      return report ("SetVni", stub->SetVni (&ctx, req, &reply));
+    }
+
+  if (args.size () == 2 && args[0] == "del")
+    {
+      cradle::v1::VniDel req;
+
+      req.set_vni (strtoul (args[1].c_str (), nullptr, 0));
+      return report ("DelVni", stub->DelVni (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+static int
+vtep (Cradle::Stub *stub, const std::string &addr)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::VtepSource req;
+  cradle::v1::Empty reply;
+
+  req.set_addr (addr);
+  set_deadline (&ctx);
+  return report ("SetVtepSource", stub->SetVtepSource (&ctx, req, &reply));
+}
+
+/* "vtep|pe|sid <address> [label <n>] [esi <esi>] ...", from args[i] on: what
+   the messages for an address and for a slot have in common. false if it is
+   not that. */
+template <typename Msg>
+static bool
+set_remote (const std::vector<std::string> &args, size_t i, Msg *req, bool is_fdb)
+{
+  if (i + 1 >= args.size ())
+    return false;
+
+  if (args[i] == "vtep")
+    req->set_remote_vtep (args[i + 1]);
+  else if (args[i] == "pe")
+    req->set_remote_pe (args[i + 1]);
+  else if (args[i] == "sid")
+    req->set_remote_sid (args[i + 1]);
+  else
+    return false;
+
+  for (i += 2; i < args.size (); i++)
+    {
+      if (args[i] == "label" && i + 1 < args.size ())
+	req->set_remote_label (strtoul (args[++i].c_str (), nullptr, 0));
+      else if (args[i] == "esi" && i + 1 < args.size ())
+	req->set_esi (args[++i]);
+      else if (!is_fdb)
+	return false;
+    }
+
+  return true;
+}
+
+static int
+fdb (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () >= 5 && args[0] == "add")
+    {
+      cradle::v1::FdbRemote req;
+
+      req.set_mac (args[1]);
+      req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
+      if (!set_remote (args, 3, &req, true))
+	return usage ();
+      for (size_t i = 5; i < args.size (); i++)
+	{
+	  if (args[i] == "leaf")
+	    req.set_etree_leaf (true);
+	  else if (args[i] == "nexthop" && i + 1 < args.size ())
+	    req.set_nexthop_id (strtoul (args[++i].c_str (), nullptr, 0));
+	  else if ((args[i] == "label" || args[i] == "esi") && i + 1 < args.size ())
+	    i++;
+	  else
+	    return usage ();
+	}
+      return report ("AddFdbRemote", stub->AddFdbRemote (&ctx, req, &reply));
+    }
+
+  if (args.size () == 4 && args[0] == "local")
+    {
+      cradle::v1::FdbLocal req;
+
+      req.set_mac (args[1]);
+      req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
+      req.set_port (args[3]);
+      return report ("AddFdbLocal", stub->AddFdbLocal (&ctx, req, &reply));
+    }
+
+  if (args.size () == 3 && args[0] == "del")
+    {
+      cradle::v1::FdbRemoteDel req;
+
+      req.set_mac (args[1]);
+      req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
+      return report ("DelFdbRemote", stub->DelFdbRemote (&ctx, req, &reply));
+    }
+
+  if (!args.empty () && args[0] == "flush")
+    {
+      cradle::v1::FdbFlush req;
+
+      for (size_t i = 1; i < args.size (); i++)
+	{
+	  if (args[i] == "port" && i + 1 < args.size ())
+	    req.set_port (args[++i]);
+	  else if (args[i] == "bd" && i + 1 < args.size ())
+	    req.set_vlan (strtoul (args[++i].c_str (), nullptr, 0));
+	  else
+	    return usage ();
+	}
+      return report ("FlushFdb", stub->FlushFdb (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+static int
+slot (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::ReplSlot req;
+  cradle::v1::Empty reply;
+
+  if (args.size () < 4 || (args[0] != "add" && args[0] != "del"))
+    return usage ();
+
+  req.set_bd (strtoul (args[1].c_str (), nullptr, 0));
+  if (!set_remote (args, 2, &req, false))
+    return usage ();
+
+  set_deadline (&ctx);
+  if (args[0] == "add")
+    return report ("AddReplSlot", stub->AddReplSlot (&ctx, req, &reply));
+  return report ("DelReplSlot", stub->DelReplSlot (&ctx, req, &reply));
+}
+
+/* What comes back under `local` is of the kind of the remote: a VNI from a
+   VTEP, a label from a PE, a SID otherwise. */
+static int
+xc (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () >= 2 && args[0] == "del")
+    {
+      cradle::v1::XconnectDel req;
+
+      req.set_port (args[1]);
+      if (args.size () == 4 && args[2] == "vid")
+	req.set_vid (strtoul (args[3].c_str (), nullptr, 0));
+      else if (args.size () != 2)
+	return usage ();
+      return report ("DelXconnect", stub->DelXconnect (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 4 && args[0] == "add")
+    {
+      cradle::v1::Xconnect req;
+
+      req.set_port (args[1]);
+      if (args[2] == "vtep")
+	req.set_remote_vtep (args[3]);
+      else if (args[2] == "pe")
+	req.set_remote_pe (args[3]);
+      else if (args[2] == "sid")
+	req.set_remote_sid (args[3]);
+      else
+	return usage ();
+
+      for (size_t i = 4; i + 1 < args.size (); i += 2)
+	{
+	  unsigned long n = strtoul (args[i + 1].c_str (), nullptr, 0);
+
+	  if (args[i] == "vni")
+	    req.set_remote_vni (n);
+	  else if (args[i] == "label")
+	    req.set_remote_label (n);
+	  else if (args[i] == "vid")
+	    req.set_vid (n);
+	  else if (args[i] == "local" && args[2] == "vtep")
+	    req.set_local_vni (n);
+	  else if (args[i] == "local" && args[2] == "pe")
+	    req.set_local_label (n);
+	  else if (args[i] == "local")
+	    req.set_local_sid (args[i + 1]);
+	  else
+	    return usage ();
+	}
+      if (args.size () % 2)
+	return usage ();
+      return report ("AddXconnect", stub->AddXconnect (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+/* WatchFdb has no end: the client ends it, when it has read so many events
+   or after so long. Either is what a test waits for, so both are fine. */
+static int
+watch (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  long want = args.size () > 0 ? atol (args[0].c_str ()) : 0;
+  double seconds = args.size () > 1 ? atof (args[1].c_str ()) : 2;
+  grpc::ClientContext ctx;
+  cradle::v1::WatchFdbRequest req;
+  cradle::v1::FdbEvent e;
+  long n = 0;
+
+  if (args.size () > 2)
+    return usage ();
+
+  if (!client_instance.empty ())
+    ctx.AddMetadata ("cradle-client-instance", client_instance);
+  ctx.set_deadline (std::chrono::system_clock::now () +
+		    std::chrono::milliseconds ((long) (seconds * 1000)));
+
+  std::unique_ptr<grpc::ClientReader<cradle::v1::FdbEvent> > reader = stub->WatchFdb (&ctx, req);
+
+  while (reader->Read (&e))
+    {
+      printf ("%s %s bd %u ifindex %u\n", e.event () ? "aged" : "learned", e.mac ().c_str (),
+	      e.bd (), e.port ());
+      fflush (stdout);
+      if (++n == want)
+	{
+	  ctx.TryCancel ();
+	  break;
+	}
+    }
+
+  grpc::Status s = reader->Finish ();
+
+  if (s.error_code () != grpc::StatusCode::CANCELLED &&
+      s.error_code () != grpc::StatusCode::DEADLINE_EXCEEDED)
+    {
+      report ("WatchFdb", s);
+      return 1;
+    }
+
+  printf ("events %ld\n", n);
+  return 0;
 }
 
 static int
@@ -262,6 +587,12 @@ nexthop (Cradle::Stub *stub, const std::vector<std::string> &args)
 	req.set_encap_mode (value == "insert" ? 2 : 0);
       else if (args[i] == "gtp")
 	req.set_gtp_dst (value);
+      else if (args[i] == "vtep")
+	req.set_vxlan_vtep (value);
+      else if (args[i] == "vni")
+	req.set_vxlan_l3vni (strtoul (value.c_str (), nullptr, 0));
+      else if (args[i] == "rmac")
+	req.set_vxlan_rmac (value);
       else
 	return usage ();
     }
@@ -559,7 +890,9 @@ dump (Cradle::Stub *stub, const std::vector<std::string> &args)
   if (args.empty ())
     return usage ();
 
-  if (args[0] == "ipv4")
+  if (args[0] == "l2")
+    req.set_table (cradle::v1::DUMP_L2);
+  else if (args[0] == "ipv4")
     req.set_table (cradle::v1::DUMP_IPV4);
   else if (args[0] == "ipv6")
     req.set_table (cradle::v1::DUMP_IPV6);
@@ -606,6 +939,16 @@ dump (Cradle::Stub *stub, const std::vector<std::string> &args)
 		      f.nh ().oif (), f.nh ().flags ());
 	      print_labels (f.nh ().labels ());
 	    }
+	  printf ("\n");
+	}
+      else if (e.has_fdb ())
+	{
+	  const auto &f = e.fdb ();
+
+	  printf ("fdb %s bd %u ifindex %u flags %u", f.mac ().c_str (), f.vlan (), f.oif (),
+		  f.flags ());
+	  if (!f.remote_sid ().empty ())
+	    printf (" remote %s", f.remote_sid ().c_str ());
 	  printf ("\n");
 	}
       else if (e.has_mpls ())
@@ -912,6 +1255,20 @@ main (int argc, char **argv)
     return bench (channel, atol (argv[3]), atol (argv[4]));
   if (command == "port")
     return port (stub.get (), args);
+  if (command == "domain")
+    return domain (stub.get (), args);
+  if (command == "vni")
+    return vni (stub.get (), args);
+  if (command == "vtep" && args.size () == 1)
+    return vtep (stub.get (), args[0]);
+  if (command == "fdb")
+    return fdb (stub.get (), args);
+  if (command == "slot")
+    return slot (stub.get (), args);
+  if (command == "xc")
+    return xc (stub.get (), args);
+  if (command == "watch")
+    return watch (stub.get (), args);
   if (command == "nexthop")
     return nexthop (stub.get (), args);
   if (command == "ilm")
