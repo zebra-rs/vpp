@@ -30,11 +30,13 @@
 typedef enum
 {
   CRADLE_STATUS_OK = 0,
+  CRADLE_STATUS_CANCELLED = 1,
   CRADLE_STATUS_INVALID_ARGUMENT = 3,
   CRADLE_STATUS_NOT_FOUND = 5,
   CRADLE_STATUS_ALREADY_EXISTS = 6,
   CRADLE_STATUS_RESOURCE_EXHAUSTED = 8,
   CRADLE_STATUS_FAILED_PRECONDITION = 9,
+  CRADLE_STATUS_ABORTED = 10,
   CRADLE_STATUS_UNIMPLEMENTED = 12,
   CRADLE_STATUS_INTERNAL = 13,
   CRADLE_STATUS_UNAVAILABLE = 14,
@@ -62,6 +64,19 @@ typedef enum
   CRADLE_OP_ADD_LOCAL_SID,
   CRADLE_OP_DEL_LOCAL_SID,
   CRADLE_OP_SET_SRV6_ENCAP_SOURCE,
+  CRADLE_OP_SET_L2_DOMAIN,
+  CRADLE_OP_ADD_FDB_LOCAL,
+  CRADLE_OP_ADD_FDB_REMOTE,
+  CRADLE_OP_DEL_FDB_REMOTE,
+  CRADLE_OP_FLUSH_FDB,
+  CRADLE_OP_SET_VNI,
+  CRADLE_OP_DEL_VNI,
+  CRADLE_OP_SET_VTEP_SOURCE,
+  CRADLE_OP_ADD_REPL_SLOT,
+  CRADLE_OP_DEL_REPL_SLOT,
+  CRADLE_OP_ADD_XCONNECT,
+  CRADLE_OP_DEL_XCONNECT,
+  CRADLE_OP_WATCH_FDB,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -100,8 +115,7 @@ typedef struct
 
 /* What a nexthop asks for beyond a gateway, an interface, labels and
    segments, and which VPP does not do yet. */
-#define CRADLE_NH_ENCAP_GTP   (1 << 2)
-#define CRADLE_NH_ENCAP_VXLAN (1 << 3)
+#define CRADLE_NH_ENCAP_GTP (1 << 2)
 
 /* the most labels a nexthop puts on a packet */
 #define CRADLE_MAX_LABELS 12
@@ -159,7 +173,49 @@ typedef struct
   uint32_t table_id; /* 0 is the default table */
 } cradle_route_t;
 
+/* FdbDumpEntry.flags, the FDB_F_* of the contract. An entry with none was
+   learned from a frame. */
+#define CRADLE_FDB_F_REMOTE (1 << 1) /* behind another router */
+#define CRADLE_FDB_F_VXLAN  (1 << 2) /* which is a VTEP */
+#define CRADLE_FDB_F_MPLS   (1 << 3) /* which is a PE, with its label */
+#define CRADLE_FDB_F_STATIC (1 << 5) /* on a port, as the client said */
+
+/* Where the frames of a bridge domain go which leave this router: a VTEP,
+   under the VNI of the bridge domain, or a PE with the label it gave. */
+#define CRADLE_L2_REMOTE_VTEP 1
+#define CRADLE_L2_REMOTE_PE   2
+#define CRADLE_L2_REMOTE_SID  3 /* an SRv6 SID, which VPP does not do */
+
+/* What the client asked for with an address or a slot and VPP does not do:
+   the call is refused, with a status which says so. */
+#define CRADLE_L2_ASKS_ESI     (1 << 0) /* an Ethernet segment */
+#define CRADLE_L2_ASKS_ETREE   (1 << 1)
+#define CRADLE_L2_ASKS_NEXTHOP (1 << 2) /* the nexthop to reach the remote by */
+
+typedef struct
+{
+  uint8_t kind; /* CRADLE_L2_REMOTE_* */
+  uint8_t asks; /* CRADLE_L2_ASKS_* */
+  cradle_ip_t addr;
+  uint32_t label; /* of CRADLE_L2_REMOTE_PE */
+} cradle_l2_remote_addr_t;
+
+/* FdbEvent.event */
+#define CRADLE_FDB_EVENT_LEARN 0
+#define CRADLE_FDB_EVENT_AGE   1
+
+/* One event of WatchFdb: an address was learned on a port, or one which was
+   is gone. */
+typedef struct
+{
+  uint8_t mac[6];
+  uint8_t event; /* CRADLE_FDB_EVENT_* */
+  uint32_t bd;
+  uint32_t port; /* the ifindex of Linux it was learned on */
+} cradle_fdb_event_t;
+
 /* DumpRequest.table, the tables which VPP has */
+#define CRADLE_DUMP_L2	    0
 #define CRADLE_DUMP_IPV4    1
 #define CRADLE_DUMP_IPV6    2
 #define CRADLE_DUMP_MPLS    3
@@ -168,12 +224,15 @@ typedef struct
 
 /* One entry of a dump: a route, a label or a SID, with its nexthop if the
    client asked for it and it has one, or a nexthop, or the segments of one,
-   or a group with its members. */
+   or a group with its members, or an address of a bridge domain. */
 typedef struct
 {
   uint8_t is_route;
   uint8_t is_ilm;
   uint8_t is_sid;
+  uint8_t is_fdb; /* mac in the bridge domain table_id; flags are CRADLE_FDB_F_*,
+		     oif the port, gateway and label where a remote one is */
+  uint8_t mac[6];
   uint8_t is_segs;     /* the segments of the nexthop id */
   uint8_t has_nexthop; /* of a route, a label or a SID: the nexthop is filled in */
   uint8_t has_gateway;
@@ -248,6 +307,12 @@ typedef struct cradle_req
       uint8_t has_gateway;
       uint8_t is_ip6;
       uint8_t encap;			 /* CRADLE_NH_ENCAP_* */
+      /* symmetric IRB: the packet goes in a VXLAN tunnel of the L3 VNI to the
+	 VTEP, as a frame to the router there */
+      uint8_t has_vxlan;
+      uint8_t vxlan_rmac[6];
+      uint32_t vxlan_vni;
+      cradle_ip_t vxlan_vtep;
       uint8_t n_segs;			 /* SRv6: the segments a packet is sent through */
       uint8_t srv6_mode;		 /* CRADLE_SRV6_MODE_* */
       uint8_t segs[CRADLE_MAX_SEGS][16]; /* the first to be visited first */
@@ -324,6 +389,104 @@ typedef struct cradle_req
     {
       cradle_ip_t addr;
     } set_srv6_encap_source;
+
+    struct
+    {
+      uint32_t bd;
+      uint32_t n_members; /* how many ports are named, 0 to delete */
+    } set_l2_domain;
+
+    struct
+    {
+      uint8_t mac[6];
+      uint32_t bd;
+      char port[CRADLE_IFNAME_LEN];
+    } add_fdb_local;
+
+    struct
+    {
+      uint8_t mac[6];
+      uint32_t bd;
+      cradle_l2_remote_addr_t remote;
+    } add_fdb_remote;
+
+    struct
+    {
+      uint8_t mac[6];
+      uint32_t bd;
+    } del_fdb_remote;
+
+    struct
+    {
+      char port[CRADLE_IFNAME_LEN]; /* empty for any */
+      uint32_t bd;		    /* 0 for any */
+    } flush_fdb;
+
+    struct
+    {
+      uint32_t vni;
+      uint32_t bd;	 /* which an L2 VNI is bound to */
+      uint32_t table_id; /* which an L3 VNI is bound to, if is_l3 */
+      uint8_t rmac[6];	 /* of an L3 VNI: the MAC of this router */
+      uint8_t is_l3;
+    } set_vni;
+
+    struct
+    {
+      uint32_t vni;
+    } del_vni;
+
+    struct
+    {
+      cradle_ip_t addr;
+    } set_vtep_source;
+
+    /* AddReplSlot and DelReplSlot */
+    struct
+    {
+      uint32_t bd;
+      cradle_l2_remote_addr_t remote;
+    } repl_slot;
+
+    struct
+    {
+      char port[CRADLE_IFNAME_LEN];
+      uint32_t port_index; /* of Linux, if no name is given */
+      cradle_l2_remote_addr_t remote;
+      uint32_t remote_vni;
+      uint32_t local_vni;
+      uint32_t local_label;
+      uint32_t vid;
+      uint8_t has_local_sid;
+    } add_xconnect;
+
+    struct
+    {
+      char port[CRADLE_IFNAME_LEN];
+      uint32_t port_index;
+      uint32_t vid;
+    } del_xconnect;
+
+    struct
+    {
+      /* Set by the gRPC side when the client is gone, while the main thread
+	 may have the request: read and written with atomics only. */
+      uint8_t is_cancelled;
+
+      /* WatchFdb is executed in parts, as a dump is, and has no last part:
+	 first what is learned by now, then what changes as it changes. The
+	 main thread keeps the request while it has nothing to say. These
+	 are its, and stay from part to part. */
+      uint8_t has_begun;
+      uint8_t is_tail;	 /* what was learned before the call is said */
+      uint64_t cursor;	 /* where the next part starts */
+      uint64_t tail_seq; /* the first event after what was learned before */
+
+      /* the reply, filled with cradle_req_add_fdb_event() */
+      cradle_fdb_event_t *events;
+      uint32_t n_events;
+      uint32_t n_alloc;
+    } watch_fdb;
 
     struct
     {
@@ -440,6 +603,13 @@ int cradle_req_add_stat (cradle_req_t *r, const char *name, uint64_t packets);
 
 /* A new entry of the part of a dump, all zero, or 0 without memory. */
 cradle_dump_entry_t *cradle_req_add_dump_entry (cradle_req_t *r);
+
+/* A new event of the part of a WatchFdb, all zero, or 0 without memory. */
+cradle_fdb_event_t *cradle_req_add_fdb_event (cradle_req_t *r);
+
+/* Whether the client of a WatchFdb is gone, and saying so. */
+int cradle_req_is_cancelled (cradle_req_t *r);
+void cradle_req_cancel (cradle_req_t *r);
 
 /* Copies the members of a group into an entry. 0, or -1 without memory. */
 int cradle_dump_entry_set_members (cradle_dump_entry_t *e, const uint32_t *members, uint32_t n);

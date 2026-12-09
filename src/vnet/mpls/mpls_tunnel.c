@@ -621,13 +621,23 @@ vnet_mpls_tunnel_del (u32 sw_if_index)
     if (NULL == mt)
         return;
 
+    /*
+     * A tunnel may be deleted with its paths. The path-list is gone with
+     * its last child, and the tunnel is stacked once more as its interface
+     * goes down: on no paths, not on the path-list which was freed.
+     */
     if (FIB_NODE_INDEX_INVALID != mt->mt_path_list)
-        fib_path_list_child_remove(mt->mt_path_list,
-                                   mt->mt_sibling_index);
-    dpo_reset(&mt->mt_l2_lb);
+      {
+	fib_path_list_child_remove (mt->mt_path_list, mt->mt_sibling_index);
+	mt->mt_path_list = FIB_NODE_INDEX_INVALID;
+      }
+    fib_path_ext_list_flush (&mt->mt_path_exts);
 
     vnet_reset_interface_l3_output_node (vlib_get_main (), mt->mt_sw_if_index);
     vnet_delete_hw_interface (vnet_get_main(), mt->mt_hw_if_index);
+
+    /* after the interface went down, which stacks an L2 tunnel on a drop */
+    dpo_reset (&mt->mt_l2_lb);
 
     pool_put(mpls_tunnel_pool, mt);
     mpls_tunnel_db[sw_if_index] = ~0;

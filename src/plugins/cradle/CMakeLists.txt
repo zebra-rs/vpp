@@ -92,6 +92,9 @@ add_vpp_plugin(cradle
   cli.c
   config.c
   cradle.c
+  irb.c
+  l2.c
+  xc.c
   l3.c
   mpls_dpo.c
   mpls_node.c

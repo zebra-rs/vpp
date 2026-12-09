@@ -29,7 +29,11 @@ CLIENT = find_client()
 class TestCradle(VppAsfTestCase):
     """cradle gRPC server"""
 
-    extra_vpp_plugin_config = ["plugin cradle_plugin.so { enable }"]
+    extra_vpp_plugin_config = [
+        "plugin cradle_plugin.so { enable }",
+        # the tunnels of a bridge domain with a VNI are its
+        "plugin vxlan_plugin.so { enable }",
+    ]
 
     @classmethod
     def setUpClass(cls):
@@ -325,9 +329,9 @@ class TestCradle(VppAsfTestCase):
         self.assertNotIn("labels:[[pop", self.vapi.cli("show mpls fib 18002"))
         self.assertEqual(self.stats()["labels"], before["labels"] + 4)
 
-        # UNIMPLEMENTED into a bridge domain, INVALID_ARGUMENT a reserved
-        # label, NOT_FOUND a nexthop which was never set
-        self.refused(12, "ilm", "add", "18005", "183", "pop-l2")
+        # INVALID_ARGUMENT into no bridge domain and a reserved label,
+        # NOT_FOUND a nexthop which was never set
+        self.refused(3, "ilm", "add", "18005", "183", "pop-l2")
         self.refused(3, "ilm", "add", "15", "183", "swap")
         self.refused(5, "ilm", "add", "18005", "9999", "swap")
         self.assertNotIn("18005:", self.vapi.cli("show mpls fib 18005"))
@@ -544,6 +548,504 @@ class TestCradle(VppAsfTestCase):
             after["srv6_nexthop_errors"], before["srv6_nexthop_errors"] + 1
         )
 
+    def l2(self, line):
+        """the line of "show cradle l2" which begins like this, without its indent"""
+        for l in self.vapi.cli("show cradle l2").splitlines():
+            if l.strip().startswith(line):
+                return l.strip()
+        return None
+
+    def test_bridge(self):
+        """a bridge domain with a VNI has a tunnel to each VTEP it knows of"""
+        before = self.stats()
+
+        # What is behind a VTEP and what is flooded to it is kept, and there
+        # is no tunnel yet: the bridge domain has no VNI, this VTEP no address.
+        self.ok("fdb", "add", "02:00:00:00:00:02", "100", "vtep", "192.0.2.2")
+        self.ok("slot", "add", "100", "vtep", "192.0.2.2")
+        self.ok("fdb", "add", "02:00:00:00:00:03", "100", "vtep", "192.0.2.3")
+        self.assertEqual(
+            self.l2("bridge domain 100:").split(", ", 1)[1],
+            "0 ports, 0 named, 2 remotes, 2 addresses set",
+        )
+        self.assertEqual(
+            self.l2("VTEP 192.0.2.2:"), "VTEP 192.0.2.2: no tunnel, 1 addresses, a slot"
+        )
+        self.ok("vni", "set", "100", "100")
+        self.assertEqual(
+            self.l2("VTEP 192.0.2.3:"), "VTEP 192.0.2.3: no tunnel, 1 addresses"
+        )
+        self.assertNotIn("vni 100", self.vapi.cli("show vxlan tunnel"))
+        self.assertIn("100", self.vapi.cli("show bridge-domain"))
+
+        # with both, a tunnel for each: of the bridge domain, in the group
+        # of the tunnels, and flooded to if a slot names it
+        self.ok("vtep", "192.0.2.1")
+        self.assertIn("VTEP source 192.0.2.1", self.vapi.cli("show cradle l2"))
+        tunnels = self.vapi.cli("show vxlan tunnel")
+        self.assertIn("src 192.0.2.1 dst 192.0.2.2 src_port 4789", tunnels)
+        self.assertIn("src 192.0.2.1 dst 192.0.2.3 src_port 4789", tunnels)
+        self.assertEqual(tunnels.count("vni 100"), 2)
+        flooded = self.l2("VTEP 192.0.2.2:")
+        other = self.l2("VTEP 192.0.2.3:")
+        self.assertRegex(flooded, r": vxlan_tunnel\d+, 1 addresses, a slot, flooded to$")
+        self.assertRegex(other, r": vxlan_tunnel\d+, 1 addresses$")
+        flooded = re.search(r"vxlan_tunnel\d+", flooded).group(0)
+        other = re.search(r"vxlan_tunnel\d+", other).group(0)
+        bd = self.vapi.cli("show bridge-domain 100 detail")
+        self.assertRegex(bd, rf"{flooded} +\d+ +\d+ +1 +- +\*")
+        self.assertRegex(bd, rf"{other} +\d+ +\d+ +1 +- +-")
+        # an address is not static: one which is learned on a port takes
+        # its place, as a host which moved here has to
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"02:00:00:00:00:02 .* no +- +- +- +{flooded}")
+        self.assertRegex(fib, rf"02:00:00:00:00:03 .* no +- +- +- +{other}")
+        stats = self.stats()
+        self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 2)
+        self.assertEqual(stats["l2_tunnel_adds"], before["l2_tunnel_adds"] + 2)
+        self.assertEqual(stats["fdb"], before["fdb"] + 2)
+
+        dump = self.ok("dump", "l2")
+        self.assertIn("fdb 02:00:00:00:00:02 bd 100 ifindex 0 flags 6 remote 192.0.2.2", dump)
+        self.assertIn("fdb 02:00:00:00:00:03 bd 100 ifindex 0 flags 6 remote 192.0.2.3", dump)
+        fdb = self.vapi.cli("show cradle fdb")
+        self.assertIn("bridge domain 100: 02:00:00:00:00:02 at VTEP 192.0.2.2", fdb)
+
+        # the same again changes nothing in VPP
+        self.ok("fdb", "add", "02:00:00:00:00:02", "100", "vtep", "192.0.2.2")
+        self.ok("vni", "set", "100", "100")
+        self.ok("vtep", "192.0.2.1")
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+
+        # The slot goes, and the address of all ones names the other VTEP:
+        # zebra-rs says where to flood to either way.
+        self.ok("slot", "del", "100", "vtep", "192.0.2.2")
+        self.ok("fdb", "add", "ff:ff:ff:ff:ff:ff", "100", "vtep", "192.0.2.3")
+        bd = self.vapi.cli("show bridge-domain 100 detail")
+        self.assertRegex(bd, rf"{flooded} +\d+ +\d+ +1 +- +-")
+        self.assertRegex(bd, rf"{other} +\d+ +\d+ +1 +- +\*")
+        self.assertNotIn("ff:ff:ff:ff:ff:ff", self.vapi.cli("show l2fib all"))
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+
+        # An address which moves to another VTEP: the one nothing is behind
+        # any more goes, with its tunnel.
+        self.ok("fdb", "add", "02:00:00:00:00:02", "100", "vtep", "192.0.2.3")
+        self.assertIsNone(self.l2("VTEP 192.0.2.2:"))
+        self.assertRegex(
+            self.vapi.cli("show l2fib all"), rf"02:00:00:00:00:02 .* {other}"
+        )
+        self.assertNotIn("dst 192.0.2.2 ", self.vapi.cli("show vxlan tunnel"))
+        self.assertEqual(self.stats()["l2_tunnel_dels"], before["l2_tunnel_dels"] + 1)
+
+        # another address of this VTEP: every tunnel is made again
+        self.ok("vtep", "192.0.2.9")
+        tunnels = self.vapi.cli("show vxlan tunnel")
+        self.assertIn("src 192.0.2.9 dst 192.0.2.3", tunnels)
+        self.assertNotIn("src 192.0.2.1 ", tunnels)
+        self.assertRegex(
+            self.vapi.cli("show l2fib all"), r"02:00:00:00:00:02 .* vxlan_tunnel"
+        )
+
+        # an address which is not there is not an error
+        self.ok("fdb", "del", "02:00:00:00:00:77", "100")
+        self.ok("fdb", "del", "02:00:00:00:00:02", "100")
+        self.ok("fdb", "del", "02:00:00:00:00:03", "100")
+        self.assertIsNotNone(self.l2("VTEP 192.0.2.3:"))
+        self.ok("fdb", "del", "ff:ff:ff:ff:ff:ff", "100")
+        self.assertIsNone(self.l2("VTEP 192.0.2.3:"))
+        self.assertNotIn("vni 100", self.vapi.cli("show vxlan tunnel"))
+
+        # the bridge domain stays for its VNI, and goes with it
+        self.assertIsNotNone(self.l2("bridge domain 100:"))
+        self.ok("vni", "del", "100")
+        self.assertIsNone(self.l2("bridge domain 100:"))
+        after = self.stats()
+        self.assertEqual(after["bridge_domains"], before["bridge_domains"])
+        self.assertEqual(after["l2_tunnels"], before["l2_tunnels"])
+        self.assertEqual(after["l2_tunnel_errors"], before["l2_tunnel_errors"])
+        self.assertEqual(after["fdb"], before["fdb"])
+
+    def test_bridge_mpls(self):
+        """a PE is an MPLS tunnel of the bridge domain, and a label is popped into it"""
+        before = self.stats()
+
+        # The label of an EVPN instance. The frame under it comes in at an
+        # interface which the bridge domain has for that: of no PE, and in
+        # the group of the tunnels.
+        self.ok("nexthop", "221")
+        self.ok("ilm", "add", "22100", "221", "pop-l2", "table", "200")
+        line = self.l2("bridge domain 200:")
+        self.assertRegex(line, r", 1 labels at loop\d+$")
+        rx = re.search(r"loop\d+", line).group(0)
+        fib = self.vapi.cli("show mpls fib 22100")
+        self.assertIn(f"{rx}-rx-dpo: ethernet", fib)
+        self.assertNotIn("neos", fib)
+        self.assertIn(f"l2 bridge {rx} bd_id 200 shg 1", self.vapi.cli("show mode"))
+        self.assertRegex(
+            self.vapi.cli("show bridge-domain 200 detail"), rf"{rx} +\d+ +\d+ +1 +- +-"
+        )
+        self.assertIn("label 22100 pop_l2 id 221 table 200", self.ok("dump", "mpls"))
+        # another label of the same bridge domain: the same interface
+        self.ok("ilm", "add", "22101", "221", "pop-l2", "table", "200")
+        self.assertRegex(self.l2("bridge domain 200:"), rf", 2 labels at {rx}$")
+        self.assertIn(f"{rx}-rx-dpo: ethernet", self.vapi.cli("show mpls fib 22101"))
+        self.assertEqual(self.stats()["l2_tunnels"], before["l2_tunnels"])
+
+        # A PE with its label: a tunnel to its address, by the routes of the
+        # default table, under that label. Nothing else is needed for it.
+        self.ok("fdb", "add", "02:00:00:00:20:02", "200", "pe", "192.0.2.202", "label", "20200")
+        self.ok("slot", "add", "200", "pe", "192.0.2.202", "label", "20200")
+        self.ok("fdb", "add", "02:00:00:00:20:03", "200", "pe", "192.0.2.203", "label", "20300")
+        flooded = self.l2("PE 192.0.2.202 label 20200:")
+        other = self.l2("PE 192.0.2.203 label 20300:")
+        self.assertRegex(flooded, r": mpls-tunnel\d+, 1 addresses, a slot, flooded to$")
+        self.assertRegex(other, r": mpls-tunnel\d+, 1 addresses$")
+        flooded = re.search(r"mpls-tunnel\d+", flooded).group(0)
+        other = re.search(r"mpls-tunnel\d+", other).group(0)
+        tunnels = self.vapi.cli("show mpls tunnel")
+        self.assertIn("via 192.0.2.202 in fib:0", tunnels)
+        self.assertIn("labels:[[20200 pipe ttl:255 exp:0]]", tunnels)
+        self.assertIn("labels:[[20300 pipe ttl:255 exp:0]]", tunnels)
+        bd = self.vapi.cli("show bridge-domain 200 detail")
+        self.assertRegex(bd, rf"{flooded} +\d+ +\d+ +1 +- +\*")
+        self.assertRegex(bd, rf"{other} +\d+ +\d+ +1 +- +-")
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"02:00:00:00:20:02 .* no +- +- +- +{flooded}")
+        self.assertRegex(fib, rf"02:00:00:00:20:03 .* no +- +- +- +{other}")
+        stats = self.stats()
+        self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 2)
+        self.assertEqual(stats["fdb"], before["fdb"] + 2)
+        self.assertIn(
+            "fdb 02:00:00:00:20:02 bd 200 ifindex 0 flags 10 remote 192.0.2.202",
+            self.ok("dump", "l2"),
+        )
+        self.assertIn(
+            "bridge domain 200: 02:00:00:00:20:02 at PE 192.0.2.202 label 20200",
+            self.vapi.cli("show cradle fdb"),
+        )
+
+        # the address of this VTEP is nothing a tunnel to a PE is made of
+        self.ok("vtep", "192.0.2.201")
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+        self.assertEqual(self.l2("PE 192.0.2.203 label 20300:").split(":")[1].split(",")[0].strip(), other)
+
+        # A PE under another label is another remote. Its slot is deleted
+        # without the label, which a client which withdraws it may not have:
+        # the slots of the PE under every label go.
+        self.ok("slot", "add", "200", "pe", "192.0.2.202", "label", "20201")
+        self.assertRegex(
+            self.l2("PE 192.0.2.202 label 20201:"),
+            r": mpls-tunnel\d+, 0 addresses, a slot, flooded to$",
+        )
+        self.ok("slot", "del", "200", "pe", "192.0.2.202")
+        self.assertIsNone(self.l2("PE 192.0.2.202 label 20201:"))
+        self.assertRegex(
+            self.l2("PE 192.0.2.202 label 20200:"), r": mpls-tunnel\d+, 1 addresses$"
+        )
+        self.assertRegex(
+            self.vapi.cli("show bridge-domain 200 detail"), rf"{flooded} +\d+ +\d+ +1 +- +-"
+        )
+        # one which is not there is not an error
+        self.ok("slot", "del", "200", "pe", "192.0.2.202")
+        self.ok("slot", "del", "200", "pe", "192.0.2.209", "label", "20900")
+
+        # a label moves to another bridge domain, and becomes one of a table
+        self.ok("ilm", "add", "22101", "221", "pop-l2", "table", "201")
+        self.assertRegex(self.l2("bridge domain 200:"), rf", 1 labels at {rx}$")
+        line = self.l2("bridge domain 201:")
+        self.assertRegex(line, r", 1 labels at loop\d+$")
+        rx2 = re.search(r"loop\d+", line).group(0)
+        self.assertIn(f"{rx2}-rx-dpo: ethernet", self.vapi.cli("show mpls fib 22101"))
+        self.ok("ilm", "add", "22101", "221", "pop-l3")
+        self.assertIsNone(self.l2("bridge domain 201:"))
+        self.assertNotIn("rx-dpo", self.vapi.cli("show mpls fib 22101"))
+        self.assertNotIn(rx2, self.vapi.cli("show interface"))
+        self.ok("ilm", "del", "22101")
+
+        # what is refused, and said
+        mac = "02:00:00:00:20:09"
+        e = self.refused(3, "ilm", "add", "22102", "221", "pop-l2", "table", "0")
+        self.assertIn("label 22102: 0 is not the id of a bridge domain", e)
+        e = self.refused(3, "fdb", "add", mac, "200", "pe", "192.0.2.202", "label", "3")
+        self.assertIn("label 3: reserved, or not a label of 20 bits", e)
+        e = self.refused(3, "fdb", "add", mac, "200", "pe", "0.0.0.0", "label", "20200")
+        self.assertIn("0.0.0.0 is not the address of a PE", e)
+        e = self.refused(
+            12, "fdb", "add", mac, "200", "pe", "192.0.2.202", "label", "20200", "esi",
+            "00:11:22:33:44:55:66:77:88:99",
+        )  # fmt: skip
+        self.assertIn("Ethernet segments are not implemented by VPP", e)
+        self.assertEqual(self.stats()["fdb"], stats["fdb"])
+
+        # The tunnels go with what is behind them, and the bridge domain
+        # stays for its label and goes with it.
+        self.ok("fdb", "del", "02:00:00:00:20:02", "200")
+        self.ok("fdb", "del", "02:00:00:00:20:03", "200")
+        self.assertIn("No MPLS tunnels", self.vapi.cli("show mpls tunnel"))
+        self.assertRegex(self.l2("bridge domain 200:"), rf", 1 labels at {rx}$")
+        self.ok("ilm", "del", "22100")
+        self.assertIsNone(self.l2("bridge domain 200:"))
+        self.assertNotIn(rx, self.vapi.cli("show interface"))
+        after = self.stats()
+        for k in "bridge_domains", "l2_tunnels", "l2_tunnel_errors", "fdb", "labels":
+            self.assertEqual(after[k], before[k], k)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"] + 3)
+        self.assertEqual(after["l2_tunnel_dels"], before["l2_tunnel_dels"] + 3)
+
+    def test_bridge_refused(self):
+        """what VPP cannot do with a bridge domain is refused, and said"""
+        mac = "02:00:00:00:00:02"
+        before = self.stats()
+        e = self.refused(12, "fdb", "add", mac, "100", "sid", "2001:db8::1")
+        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
+        e = self.refused(
+            12, "fdb", "add", mac, "100", "vtep", "192.0.2.2", "esi",
+            "00:11:22:33:44:55:66:77:88:99",
+        )  # fmt: skip
+        self.assertIn("Ethernet segments are not implemented by VPP", e)
+        e = self.refused(12, "fdb", "add", mac, "100", "vtep", "192.0.2.2", "leaf")
+        self.assertIn("E-Tree is not implemented by VPP", e)
+        e = self.refused(12, "slot", "add", "100", "sid", "2001:db8::1")
+        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
+        # a frame to a group is flooded: there is no one place it is at
+        e = self.refused(3, "fdb", "add", "01:00:5e:00:00:01", "100", "vtep", "192.0.2.2")
+        self.assertIn("is the address of a group", e)
+        # the bridge domain 0 of VPP is the one which bridges nothing
+        e = self.refused(3, "fdb", "add", mac, "0", "vtep", "192.0.2.2")
+        self.assertIn("0 is not the id of a bridge domain", e)
+        e = self.refused(3, "vni", "set", "100", "0")
+        self.assertIn("0 is not the id of a bridge domain", e)
+        # a port is an interface linux-cp has a pair for: none here
+        e = self.refused(9, "fdb", "local", mac, "100", "e1")
+        self.assertIn("e1 is not a port of bridge domain 100", e)
+        self.refused(9, "port", "bridge", "e1", "100")
+        # nothing is left of a call which was refused
+        after = self.stats()
+        self.assertEqual(after["bridge_domains"], before["bridge_domains"])
+        self.assertEqual(after["l2_remotes"], before["l2_remotes"])
+        self.assertEqual(after["fdb"], before["fdb"])
+
+    def test_xconnect_refused(self):
+        """a cross-connect is checked before its port is looked for"""
+        before = self.stats()
+        e = self.refused(12, "xc", "add", "e1", "sid", "2001:db8::1")
+        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
+        e = self.refused(3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "0")
+        self.assertIn("0 is not a VNI", e)
+        e = self.refused(
+            3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "local", "16777216"
+        )
+        self.assertIn("16777216 is not a VNI", e)
+        e = self.refused(3, "xc", "add", "e1", "vtep", "0.0.0.0", "vni", "100")
+        self.assertIn("0.0.0.0 is not the address of a VTEP", e)
+        e = self.refused(3, "xc", "add", "e1", "pe", "192.0.2.2", "label", "3")
+        self.assertIn("label 3: reserved, or not a label of 20 bits", e)
+        e = self.refused(
+            3, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "local", "1048576"
+        )
+        self.assertIn("label 1048576: reserved, or not a label of 20 bits", e)
+        e = self.refused(3, "xc", "add", "e1", "pe", "224.0.0.1", "label", "24000")
+        self.assertIn("224.0.0.1 is not the address of a PE", e)
+        e = self.refused(3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "vid", "4095")
+        self.assertIn("4095 is not a VLAN", e)
+        # a port is an interface linux-cp has a pair for: none here
+        self.refused(9, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "local", "101")
+        self.refused(9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "local", "24001")
+        self.refused(9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "vid", "30")
+        # and it has a name
+        self.refused(3, "xc", "add", "", "vtep", "192.0.2.2", "vni", "100")
+        # one which is not there is not an error
+        self.ok("xc", "del", "e1")
+        self.ok("xc", "del", "e1", "vid", "30")
+        # nothing is left of a call which was refused
+        after = self.stats()
+        self.assertEqual(after["xconnects"], 0)
+        self.assertEqual(after["xconnect_adds"], before["xconnect_adds"])
+        self.assertEqual(after["xconnect_errors"], before["xconnect_errors"] + 11)
+        self.assertEqual(after["xconnect_dels_absent"], before["xconnect_dels_absent"] + 2)
+        self.assertEqual(after["l2_tunnels"], before["l2_tunnels"])
+        self.assertEqual(after["labels"], before["labels"])
+        self.assertNotIn("cross-connect", self.vapi.cli("show cradle l2"))
+
+    def test_irb(self):
+        """an L3 VNI is a routed interface in the table of its VRF, with a tunnel to each router"""
+        me, far = "02:00:00:00:01:ff", "02:00:00:00:02:ff"
+        before = self.stats()
+        self.ok("vtep", "192.0.2.50")
+
+        # The VNI: a bridge domain of the plugin's own, which learns and
+        # floods nothing, with one routed interface which has the address of
+        # this router and is in the table.
+        self.ok("vni", "l3", "5000", "5010", me)
+        line = self.l2("L3 VNI 5000:")
+        self.assertRegex(
+            line, rf"^L3 VNI 5000: loop\d+, bridge domain \d+ of VPP, table 5010, this router {me}$"
+        )
+        bvi = re.search(r"loop\d+", line).group(0)
+        bd = re.search(r"bridge domain (\d+)", line).group(1)
+        self.assertGreater(int(bd), 0xFFFF)
+        self.assertRegex(self.vapi.cli("show mode"), rf"l2 bridge {bvi} bd_id {bd} bvi")
+        self.assertRegex(self.vapi.cli("show hardware-interfaces " + bvi), me)
+        stats = self.stats()
+        self.assertEqual(stats["l3_vnis"], before["l3_vnis"] + 1)
+        self.assertEqual(stats["bridge_domains"], before["bridge_domains"])
+
+        # A nexthop into it: a tunnel of the VNI to the VTEP, the router
+        # there behind it, and a neighbour of the routed interface. Routes of
+        # both families go there, whatever the family of the VTEP.
+        self.ok("nexthop", "231", "vtep", "192.0.2.52", "vni", "5000", "rmac", far)
+        self.ok("route", "add", "10.231.0.0/24", "231", "table", "5010")
+        self.ok("route", "add", "2001:db8:231::/64", "231", "table", "5010")
+        line = self.l2("VTEP 192.0.2.52:")
+        self.assertRegex(line, rf": vxlan_tunnel\d+, the router {far}, 1 nexthops$")
+        tunnel = re.search(r"vxlan_tunnel\d+", line).group(0)
+        self.assertRegex(
+            self.vapi.cli("show vxlan tunnel"),
+            r"src 192.0.2.50 dst 192.0.2.52 src_port 4789 dst_port 4789 vni 5000",
+        )
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{far} .* {tunnel}")
+        self.assertRegex(self.vapi.cli("show ip neighbor"), rf"192.0.2.52 +S\S* +{far} +{bvi}")
+        fib = self.vapi.cli("show ip fib table 5010 10.231.0.0/24")
+        self.assertIn(f"ipv4 via 192.0.2.52 {bvi}", fib)
+        self.assertIn("0200000002ff0200000001ff0800", fib)
+        fib = self.vapi.cli("show ip6 fib table 5010 2001:db8:231::/64")
+        self.assertIn("0200000002ff0200000001ff86dd", fib)
+        # the neighbour is no route to the VTEP in the table of the customer
+        self.assertNotIn("192.0.2.52/32", self.vapi.cli("show ip fib table 5010"))
+        self.assertIn(
+            f"L3 VNI 5000 to the router {far} at VTEP 192.0.2.52, 2 routes",
+            self.vapi.cli("show cradle nexthops"),
+        )
+        stats = self.stats()
+        self.assertEqual(stats["l3_vni_remotes"], before["l3_vni_remotes"] + 1)
+        self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 1)
+
+        # another nexthop to the same router: the same tunnel
+        self.ok("nexthop", "232", "via", "10.255.0.32", "vtep", "192.0.2.52", "vni", "5000", "rmac", far)
+        self.assertRegex(self.l2("VTEP 192.0.2.52:"), r", 2 nexthops$")
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+
+        # A nexthop into a VNI which is not set, as BGP may have a route
+        # before the device of the VNI is there: what is needed is made, and
+        # the routed interface is down until the VNI is set.
+        self.ok("nexthop", "233", "vtep", "192.0.2.53", "vni", "5001", "rmac", "02:00:00:00:03:ff")
+        self.ok("route", "add", "10.233.0.0/24", "233", "table", "5011")
+        self.assertRegex(self.l2("L3 VNI 5001:"), r"bridge domain \d+ of VPP, not set$")
+        self.assertIn("dpo-drop", self.vapi.cli("show ip fib table 5011 10.233.0.0/24"))
+        self.ok("vni", "l3", "5001", "5011", "02:00:00:00:01:fe")
+        self.assertIn(
+            "0200000003ff0200000001fe0800",
+            self.vapi.cli("show ip fib table 5011 10.233.0.0/24"),
+        )
+        self.assertEqual(self.stats()["l3_vnis"], before["l3_vnis"] + 2)
+
+        # the address of this router, and the table, are changed in place
+        stats = self.stats()
+        self.ok("vni", "l3", "5000", "5012", "02:00:00:00:01:aa")
+        self.assertRegex(self.l2("L3 VNI 5000:"), rf"{bvi}, .*, table 5012, this router 02:00:00:00:01:aa$")
+        self.assertIn(
+            "0200000002ff0200000001aa0800",
+            self.vapi.cli("show ip fib table 5010 10.231.0.0/24"),
+        )
+        # and so is the address of the router at the other VTEP
+        self.ok("nexthop", "231", "vtep", "192.0.2.52", "vni", "5000", "rmac", "02:00:00:00:02:aa")
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"02:00:00:00:02:aa .* {tunnel}")
+        self.assertNotIn(far, fib)
+        self.assertIn(
+            "0200000002aa0200000001aa0800",
+            self.vapi.cli("show ip fib table 5010 10.231.0.0/24"),
+        )
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+
+        # what is refused, and said
+        e = self.refused(3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "0", "rmac", far)
+        self.assertIn("0 is not a VNI", e)
+        e = self.refused(
+            3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "5000", "rmac", "01:00:5e:00:00:01"
+        )
+        self.assertIn("is not the address of the router at the VTEP", e)
+        e = self.refused(
+            3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "5000", "rmac", far, "label", "16"
+        )
+        self.assertIn("a VXLAN tunnel, and labels, segments or another tunnel", e)
+        e = self.refused(3, "vni", "l3", "5002", "5010", "00:00:00:00:00:00")
+        self.assertIn("an L3 VNI needs the address of this router", e)
+        e = self.refused(3, "ilm", "add", "23100", "231", "swap")
+        self.assertIn("nexthop 231 routes into an L3 VNI", e)
+        self.assertIsNone(self.l2("L3 VNI 5002:"))
+        self.assertIsNone(self.l2("VTEP 192.0.2.54:"))
+
+        # A VNI is that of a bridge domain or that of a table. As that of a
+        # bridge domain it routes no more, and the nexthops keep what was made.
+        self.ok("vni", "set", "5000", "150")
+        self.assertIn("VNI 5000", self.l2("bridge domain 150:"))
+        self.assertRegex(self.l2("L3 VNI 5000:"), r", not set$")
+        self.assertIn("dpo-drop", self.vapi.cli("show ip fib table 5010 10.231.0.0/24"))
+        self.ok("vni", "l3", "5000", "5010", me)
+        self.assertNotIn("VNI 5000", self.l2("bridge domain 150:") or "")
+        self.assertRegex(self.l2("L3 VNI 5000:"), rf", table 5010, this router {me}$")
+        self.assertIn(
+            "0200000002aa0200000001ff0800",
+            self.vapi.cli("show ip fib table 5010 10.231.0.0/24"),
+        )
+
+        # another address of this VTEP: the tunnels are made again
+        self.ok("vtep", "192.0.2.59")
+        tunnels = self.vapi.cli("show vxlan tunnel")
+        self.assertIn("src 192.0.2.59 dst 192.0.2.52", tunnels)
+        self.assertIn("src 192.0.2.59 dst 192.0.2.53", tunnels)
+        self.assertNotIn("src 192.0.2.50 ", tunnels)
+        self.assertRegex(self.vapi.cli("show l2fib all"), r"02:00:00:00:02:aa .* vxlan_tunnel")
+
+        # The VNI which is deleted is set no more, and goes with the last
+        # nexthop into it: here, as they become nexthops of another kind.
+        self.ok("vni", "del", "5001")
+        self.assertRegex(self.l2("L3 VNI 5001:"), r", not set$")
+        self.ok("route", "del", "10.233.0.0/24", "table", "5011")
+        self.ok("nexthop", "233", "via", "10.255.0.33")
+        self.assertIsNone(self.l2("L3 VNI 5001:"))
+        self.assertNotIn("dst 192.0.2.53", self.vapi.cli("show vxlan tunnel"))
+
+        self.ok("route", "del", "10.231.0.0/24", "table", "5010")
+        self.ok("route", "del", "2001:db8:231::/64", "table", "5010")
+        self.ok("nexthop", "231", "via", "10.255.0.31")
+        self.assertRegex(self.l2("VTEP 192.0.2.52:"), r", 1 nexthops$")
+        self.ok("nexthop", "232", "via", "10.255.0.32")
+        self.assertIsNone(self.l2("VTEP 192.0.2.52:"))
+        self.assertIsNotNone(self.l2("L3 VNI 5000:"))
+        self.ok("vni", "del", "5000")
+        self.assertIsNone(self.l2("L3 VNI 5000:"))
+        # a VNI which is not there is not an error
+        self.ok("vni", "del", "5000")
+
+        self.assertNotIn("vni 500", self.vapi.cli("show vxlan tunnel"))
+        self.assertNotIn(bvi, self.vapi.cli("show interface"))
+        self.assertNotIn(bd, self.vapi.cli("show bridge-domain"))
+        after = self.stats()
+        for k in "l3_vnis", "l3_vni_remotes", "l2_tunnels", "l2_tunnel_errors":
+            self.assertEqual(after[k], before[k], k)
+        self.assertEqual(
+            after["l2_tunnel_adds"] - before["l2_tunnel_adds"],
+            after["l2_tunnel_dels"] - before["l2_tunnel_dels"],
+        )
+
+    def test_bridge_watch(self):
+        """WatchFdb waits for what is learned, and ends when its client leaves"""
+        before = self.stats()
+        # nothing is learned without a port: the client waits, then leaves
+        self.assertIn("events 0", self.ok("watch", "0", "1"))
+        for _ in range(50):
+            after = self.stats()
+            if after["fdb_watchers"] == before["fdb_watchers"]:
+                break
+            self.sleep(0.1)
+        self.assertEqual(after["fdb_watchers"], before["fdb_watchers"])
+        self.assertEqual(after["fdb_watches"], before["fdb_watches"] + 1)
+        self.assertEqual(after["fdb_watch_overruns"], before["fdb_watch_overruns"])
+        # the calls behind it in the queue were executed meanwhile, and are
+        self.ok("nexthop", "171", "via", "10.255.0.71")
+
     def test_capabilities(self):
         """the plugin says what it is and what it can do"""
         caps = self.ok("capabilities").splitlines()
@@ -554,11 +1056,180 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(instance, [f"instance {self.stats()['engine_start_time']}"])
         self.assertEqual(self.ok("capabilities").splitlines(), caps)
 
+    def test_x_bridge_mpls_resync(self):
+        """a resync keeps the label and the PEs which are sent again, and no others"""
+        a, b = 5041, 5042
+        mac = "02:00:00:00:21:01"
+        self.ok("nexthop", "211", instance=a)
+        self.ok("ilm", "add", "21100", "211", "pop-l2", "table", "210", instance=a)
+        self.ok("ilm", "add", "21101", "211", "pop-l2", "table", "210", instance=a)
+        self.ok("fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=a)
+        self.ok("slot", "add", "210", "pe", "192.0.2.211", "label", "21200", instance=a)
+        self.ok("slot", "add", "210", "pe", "192.0.2.212", "label", "21200", instance=a)
+        before = self.stats()
+        self.assertEqual(before["l2_tunnels"], 2)
+        line = self.l2("bridge domain 210:")
+        self.assertRegex(line, r", 2 labels at loop\d+$")
+        rx = re.search(r"loop\d+", line).group(0)
+
+        self.ok("resync", "begin", instance=b)
+        self.ok("nexthop", "212", instance=b)
+        self.ok("ilm", "add", "21100", "212", "pop-l2", "table", "210", instance=b)
+        self.ok("fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=b)
+        self.assertEqual(self.stats()["l2_tunnels"], 2)
+
+        # the label which was not sent again counts as a route
+        out = self.ok("resync", "end", instance=b)
+        self.assertIn("removed 1 routes, 1 nexthops, 0 ports", out)
+        after = self.stats()
+        self.assertEqual(after["l2_tunnels"], 1)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertEqual(after["l2_tunnel_dels"], before["l2_tunnel_dels"] + 1)
+        self.assertRegex(self.l2("bridge domain 210:"), rf", 1 labels at {rx}$")
+        self.assertRegex(
+            self.l2("PE 192.0.2.211 label 21200:"), r": mpls-tunnel\d+, 1 addresses$"
+        )
+        self.assertIsNone(self.l2("PE 192.0.2.212"))
+        self.assertIn(f"{rx}-rx-dpo: ethernet", self.vapi.cli("show mpls fib 21100"))
+        # left for the next client, which begins no resync: it goes then
+
+    def test_x_bridge_resync(self):
+        """a resync keeps the tunnels of what is sent again, and no others"""
+        # Named so that it runs before the resync of everything else, which
+        # counts what it removes.
+        a, b = 5051, 5052
+        self.ok("vni", "set", "140", "140", instance=a)
+        # a client which begins no resync: what the last one had is gone
+        self.assertIsNone(self.l2("bridge domain 210:"))
+        self.assertIn("No MPLS tunnels", self.vapi.cli("show mpls tunnel"))
+        self.assertNotIn("loop", self.vapi.cli("show interface"))
+        self.ok("vtep", "192.0.2.140", instance=a)
+        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a)
+        self.ok("fdb", "add", "02:00:00:00:14:02", "140", "vtep", "192.0.2.142", instance=a)
+        self.ok("slot", "add", "140", "vtep", "192.0.2.141", instance=a)
+        self.ok("slot", "add", "140", "vtep", "192.0.2.143", instance=a)
+        before = self.stats()
+        self.assertEqual(before["l2_tunnels"], 3)
+
+        # everything stays while the next client says what it has
+        self.ok("resync", "begin", instance=b)
+        self.ok("vni", "set", "140", "140", instance=b)
+        self.ok("vtep", "192.0.2.140", instance=b)
+        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=b)
+        open_ = self.stats()
+        self.assertEqual(open_["l2_tunnels"], 3)
+        self.assertEqual(open_["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertRegex(self.l2("VTEP 192.0.2.141:"), r"1 addresses, a slot, flooded to$")
+
+        # The end. An address which was not sent again counts as a route.
+        # Its VTEP goes with it, and so does the one which was only flooded
+        # to; the one of the address which stays is flooded to no more.
+        out = self.ok("resync", "end", instance=b)
+        self.assertIn("removed 1 routes, 0 nexthops, 0 ports", out)
+        after = self.stats()
+        self.assertEqual(after["l2_tunnels"], 1)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertEqual(after["l2_tunnel_dels"], before["l2_tunnel_dels"] + 2)
+        self.assertRegex(self.l2("VTEP 192.0.2.141:"), r": vxlan_tunnel\d+, 1 addresses$")
+        self.assertIsNone(self.l2("VTEP 192.0.2.142:"))
+        self.assertIsNone(self.l2("VTEP 192.0.2.143:"))
+        self.assertNotIn("02:00:00:00:14:02", self.vapi.cli("show l2fib all"))
+
+        # A resync which says neither the VNI nor the address of this VTEP
+        # again: the address behind the other VTEP is kept, without a tunnel.
+        self.ok("resync", "begin", instance=a)
+        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a)
+        self.assertIn("removed 0 routes", self.ok("resync", "end", instance=a))
+        self.assertNotIn("VTEP source", self.vapi.cli("show cradle l2"))
+        self.assertNotIn("VNI 140", self.l2("bridge domain 140:"))
+        self.assertEqual(
+            self.l2("VTEP 192.0.2.141:"), "VTEP 192.0.2.141: no tunnel, 1 addresses"
+        )
+        self.assertEqual(self.stats()["l2_tunnels"], 0)
+        self.assertNotIn("02:00:00:00:14:01", self.vapi.cli("show l2fib all"))
+        # and has one again when both are said
+        self.ok("vni", "set", "140", "140", instance=a)
+        self.ok("vtep", "192.0.2.140", instance=a)
+        self.assertRegex(self.vapi.cli("show l2fib all"), r"02:00:00:00:14:01 .* vxlan_tunnel")
+        self.assertEqual(self.stats()["l2_tunnels"], 1)
+        # left for the next client, which begins no resync: it goes then
+
+    def test_x_irb_resync(self):
+        """a resync keeps the tunnel of an L3 VNI while its nexthops are said again"""
+        a, b = 5061, 5062
+        me, far = "02:00:00:00:16:ff", "02:00:00:00:16:01"
+        self.ok("vtep", "192.0.2.160", instance=a)
+        self.ok("vni", "l3", "5160", "5161", me, instance=a)
+        self.ok("nexthop", "191", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=a)
+        self.ok(
+            "nexthop", "192", "vtep", "192.0.2.162", "vni", "5160", "rmac",
+            "02:00:00:00:16:02", instance=a,
+        )  # fmt: skip
+        self.ok("route", "add", "10.191.0.0/24", "191", "table", "5161", instance=a)
+        self.ok("route", "add", "10.192.0.0/24", "192", "table", "5161", instance=a)
+        before = self.stats()
+        self.assertEqual(before["l3_vnis"], 1)
+        self.assertEqual(before["l3_vni_remotes"], 2)
+        self.assertEqual(before["l2_tunnels"], 2)
+
+        # The next client gives the id of the nexthop to another before it
+        # says the one which routes into the VNI: the tunnel stays meanwhile,
+        # and the packets of the other side are taken out of it.
+        self.ok("resync", "begin", instance=b)
+        self.ok("nexthop", "191", "via", "10.255.0.91", instance=b)
+        self.assertRegex(self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 0 nexthops$")
+        self.ok("vtep", "192.0.2.160", instance=b)
+        self.ok("vni", "l3", "5160", "5161", me, instance=b)
+        self.ok("nexthop", "193", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=b)
+        self.ok("route", "add", "10.191.0.0/24", "193", "table", "5161", instance=b)
+        self.assertRegex(self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 1 nexthops$")
+        open_ = self.stats()
+        self.assertEqual(open_["l2_tunnels"], 2)
+        self.assertEqual(open_["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertEqual(open_["l2_tunnel_dels"], before["l2_tunnel_dels"])
+
+        # the end: the router no route goes to any more leaves, with its tunnel
+        out = self.ok("resync", "end", instance=b)
+        self.assertIn("removed 1 routes, 1 nexthops, 0 ports", out)
+        after = self.stats()
+        self.assertEqual(after["l3_vnis"], 1)
+        self.assertEqual(after["l3_vni_remotes"], 1)
+        self.assertEqual(after["l2_tunnels"], 1)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertIsNone(self.l2("VTEP 192.0.2.162:"))
+        self.assertIn(
+            "0200000016010200000016ff0800",
+            self.vapi.cli("show ip fib table 5161 10.191.0.0/24"),
+        )
+
+        # A resync which does not say the VNI again: it is set no more, the
+        # route into it stays and drops.
+        self.ok("resync", "begin", instance=a)
+        self.ok("vtep", "192.0.2.160", instance=a)
+        self.ok("nexthop", "193", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=a)
+        self.ok("route", "add", "10.191.0.0/24", "193", "table", "5161", instance=a)
+        # (the nexthop which took the id of another is not said again either)
+        out = self.ok("resync", "end", instance=a)
+        self.assertIn("removed 0 routes, 1 nexthops, 0 ports", out)
+        self.assertRegex(self.l2("L3 VNI 5160:"), r", not set$")
+        self.assertIn("dpo-drop", self.vapi.cli("show ip fib table 5161 10.191.0.0/24"))
+        self.assertEqual(self.stats()["l3_vni_remotes"], 1)
+        # left for the next client, which begins no resync: it goes then
+
     def test_y_resync(self):
         """a client keeps what the last one left, and ends with what it sent"""
         # Named so that it runs after the tests without a name, and before
         # the one which removes everything.
         self.ok("nexthop", "151", "via", "10.255.0.51", instance=5151)
+        # a client which begins no resync: the bridge domain of the last goes
+        self.assertEqual(self.stats()["bridge_domains"], 0)
+        self.assertEqual(self.stats()["l2_tunnels"], 0)
+        self.assertNotIn("vni 140", self.vapi.cli("show vxlan tunnel"))
+        self.assertNotIn("VTEP source", self.vapi.cli("show cradle l2"))
+        # and so does the L3 VNI, with what was made for it
+        self.assertEqual(self.stats()["l3_vni_remotes"], 0)
+        self.assertIsNone(self.l2("L3 VNI"))
+        self.assertNotIn("loop", self.vapi.cli("show interface"))
         self.ok("nexthop", "152", "via", "10.255.0.52", instance=5151)
         self.ok("route", "add", "10.151.0.0/24", "151", instance=5151)
         self.ok("route", "add", "10.152.0.0/24", "152", instance=5151)

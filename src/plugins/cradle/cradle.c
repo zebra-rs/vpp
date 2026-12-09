@@ -13,8 +13,10 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/l2.h>
 #include <cradle/l3.h>
 #include <cradle/srv6.h>
+#include <cradle/xc.h>
 #include <vlib/file.h>
 #include <vlib/unix/unix.h>
 #include <vnet/plugin/plugin.h>
@@ -102,6 +104,32 @@ format_cradle_op (u8 *s, va_list *args)
       return format (s, "DelLocalSid");
     case CRADLE_OP_SET_SRV6_ENCAP_SOURCE:
       return format (s, "SetSrv6EncapSource");
+    case CRADLE_OP_SET_L2_DOMAIN:
+      return format (s, "SetL2Domain");
+    case CRADLE_OP_ADD_FDB_LOCAL:
+      return format (s, "AddFdbLocal");
+    case CRADLE_OP_ADD_FDB_REMOTE:
+      return format (s, "AddFdbRemote");
+    case CRADLE_OP_DEL_FDB_REMOTE:
+      return format (s, "DelFdbRemote");
+    case CRADLE_OP_FLUSH_FDB:
+      return format (s, "FlushFdb");
+    case CRADLE_OP_SET_VNI:
+      return format (s, "SetVni");
+    case CRADLE_OP_DEL_VNI:
+      return format (s, "DelVni");
+    case CRADLE_OP_SET_VTEP_SOURCE:
+      return format (s, "SetVtepSource");
+    case CRADLE_OP_ADD_REPL_SLOT:
+      return format (s, "AddReplSlot");
+    case CRADLE_OP_DEL_REPL_SLOT:
+      return format (s, "DelReplSlot");
+    case CRADLE_OP_ADD_XCONNECT:
+      return format (s, "AddXconnect");
+    case CRADLE_OP_DEL_XCONNECT:
+      return format (s, "DelXconnect");
+    case CRADLE_OP_WATCH_FDB:
+      return format (s, "WatchFdb");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -165,9 +193,16 @@ cradle_get_stats (vlib_main_t *vm, cradle_req_t *r)
     cradle_req_fail (r, CRADLE_STATUS_RESOURCE_EXHAUSTED, "out of memory");
 }
 
-/* Executes a call, or the next part of one which is too long for a slice.
-   1 if the call is finished. */
-static int
+/* What became of a call which was executed. */
+typedef enum
+{
+  CRADLE_CALL_AGAIN, /* it is not finished and has to be executed again */
+  CRADLE_CALL_DONE,  /* it is answered */
+  CRADLE_CALL_KEPT,  /* it has nothing to say yet: it is answered later, see WatchFdb */
+} cradle_call_rv_t;
+
+/* Executes a call, or the next part of one which is too long for a slice. */
+static cradle_call_rv_t
 cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
 {
   cradle_main_t *cm = &cradle_main;
@@ -203,7 +238,7 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
       break;
     case CRADLE_OP_ADD_ROUTE_BATCH:
       if (!cradle_l3_add_route_batch (vm, r, deadline))
-	return 0;
+	return CRADLE_CALL_AGAIN;
       break;
     case CRADLE_OP_DEL_ROUTE:
       cradle_l3_del_route (vm, r);
@@ -242,12 +277,57 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
 	int was_open = cradle_l3_main.is_resyncing;
 
 	if (!cradle_l3_resync_end (vm, r, deadline))
-	  return 0;
+	  return CRADLE_CALL_AGAIN;
 	if (was_open)
 	  log_notice ("the resync ended: %lu routes, %lu nexthops and %lu ports which were not "
 		      "sent again are removed",
 		      r->resync_end.routes, r->resync_end.nexthops, r->resync_end.ports);
       }
+      break;
+    case CRADLE_OP_SET_L2_DOMAIN:
+      cradle_l2_set_domain (vm, r);
+      break;
+    case CRADLE_OP_ADD_FDB_LOCAL:
+      cradle_l2_add_fdb_local (vm, r);
+      break;
+    case CRADLE_OP_ADD_FDB_REMOTE:
+      cradle_l2_add_fdb_remote (vm, r);
+      break;
+    case CRADLE_OP_DEL_FDB_REMOTE:
+      cradle_l2_del_fdb_remote (vm, r);
+      break;
+    case CRADLE_OP_FLUSH_FDB:
+      cradle_l2_flush_fdb (vm, r);
+      break;
+    case CRADLE_OP_SET_VNI:
+      cradle_l2_set_vni (vm, r);
+      break;
+    case CRADLE_OP_DEL_VNI:
+      cradle_l2_del_vni (vm, r);
+      break;
+    case CRADLE_OP_SET_VTEP_SOURCE:
+      cradle_l2_set_vtep_source (vm, r);
+      break;
+    case CRADLE_OP_ADD_REPL_SLOT:
+      cradle_l2_add_repl_slot (vm, r);
+      break;
+    case CRADLE_OP_DEL_REPL_SLOT:
+      cradle_l2_del_repl_slot (vm, r);
+      break;
+    case CRADLE_OP_ADD_XCONNECT:
+      cradle_xc_add (vm, r);
+      break;
+    case CRADLE_OP_DEL_XCONNECT:
+      cradle_xc_del (vm, r);
+      break;
+    case CRADLE_OP_WATCH_FDB:
+      /* it comes back for its next part, which is a call again */
+      r->is_started = 0;
+      if (!cradle_l2_watch_fdb (vm, r))
+	{
+	  cm->n_ok++;
+	  return CRADLE_CALL_KEPT;
+	}
       break;
     default:
       cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "not implemented by VPP");
@@ -259,7 +339,7 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
   else
     cm->n_failed++;
 
-  return 1;
+  return CRADLE_CALL_DONE;
 }
 
 /*
@@ -281,7 +361,8 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
  *   which does not know of resyncs.
  *
  * A call which only reads changes nothing and decides nothing: a client
- * probes the plugin, and asks what it can do, before it takes it over.
+ * probes the plugin, and asks what it can do, before it takes it over. It
+ * also watches what is learned from before it programs anything.
  *
  * A call without the number belongs to the session there is: a tool, or a
  * client which does not know of this.
@@ -291,7 +372,8 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
 static int
 cradle_op_only_reads (u32 op)
 {
-  return op == CRADLE_OP_GET_STATS || op == CRADLE_OP_GET_FIB_SUMMARY || op == CRADLE_OP_DUMP;
+  return op == CRADLE_OP_GET_STATS || op == CRADLE_OP_GET_FIB_SUMMARY || op == CRADLE_OP_DUMP ||
+	 op == CRADLE_OP_WATCH_FDB;
 }
 
 static int
@@ -371,6 +453,7 @@ cradle_slice (vlib_main_t *vm, cradle_main_t *cm)
   f64 start = vlib_time_now (vm), t = 0;
   f64 deadline = start + CRADLE_SLICE_TIME;
   u32 n = 0, worked = 0;
+  cradle_call_rv_t rv;
 
   while (1)
     {
@@ -391,14 +474,20 @@ cradle_slice (vlib_main_t *vm, cradle_main_t *cm)
 	continue;
 
       worked = 1;
-      if (!cradle_execute (vm, r, deadline))
+      if ((rv = cradle_execute (vm, r, deadline)) == CRADLE_CALL_AGAIN)
 	break;
 
+      /* out of the queue before it is linked into another list */
       cradle_pending_pop (cm);
-      r->next = newest;
-      newest = r;
-      if (oldest == 0)
-	oldest = r;
+      if (rv == CRADLE_CALL_KEPT)
+	cradle_l2_watch_keep (r);
+      else
+	{
+	  r->next = newest;
+	  newest = r;
+	  if (oldest == 0)
+	    oldest = r;
+	}
 
       if (++n >= CRADLE_SLICE_N_CALLS || vlib_time_now (vm) > deadline)
 	break;
@@ -524,6 +613,7 @@ cradle_start (vlib_main_t *vm)
 
   cm->start_time = unix_time_now_nsec ();
   cradle_l3_start (vm);
+  cradle_l2_start (vm);
 
   if ((rv = cradle_bridge_init (&cm->bridge)) < 0)
     {
@@ -605,10 +695,17 @@ cradle_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 
   while (1)
     {
+      /* while a client watches what is learned, the process also wakes to
+	 look for it, see cradle_l2_tick() */
+      int ticks = cradle_l2_wants_tick ();
+      f64 wait = ticks ? cradle_l2_main.next_scan - vlib_time_now (vm) : 0;
+
       /* with work left over from the last slice the process only steps
 	 aside */
-      if (cm->pending || cradle_l3_main.is_flushing)
+      if (cm->pending || cradle_l3_main.is_flushing || (ticks && wait <= 0))
 	cradle_yield (vm);
+      else if (ticks)
+	vlib_process_wait_for_event_or_clock (vm, wait);
       else
 	vlib_process_wait_for_event (vm);
 
@@ -622,6 +719,15 @@ cradle_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
       cm->is_signaled = 0;
       cradle_take (cm);
       cradle_slice (vm, cm);
+
+      if (cradle_l2_wants_tick () && vlib_time_now (vm) >= cradle_l2_main.next_scan)
+	{
+	  cradle_req_t *newest = 0, *oldest = 0;
+
+	  cradle_l2_tick (vm, &newest, &oldest);
+	  if (newest)
+	    cradle_queue_push_list (&cm->bridge.replies, newest, oldest);
+	}
     }
 
   return 0;
@@ -650,7 +756,7 @@ cradle_exit (vlib_main_t *vm)
   vlib_node_set_state (vm, cradle_wake_node.index, VLIB_NODE_STATE_DISABLED);
 
   /* What was taken and not executed is answered by the control thread, as
-     what is still queued is. */
+     what is still queued is. So are the calls which watch. */
   while ((r = cradle_pending_pop (cm)))
     {
       cradle_req_fail (r, CRADLE_STATUS_UNAVAILABLE, "VPP is stopping");
@@ -659,6 +765,7 @@ cradle_exit (vlib_main_t *vm)
       if (oldest == 0)
 	oldest = r;
     }
+  cradle_l2_watch_end (CRADLE_STATUS_UNAVAILABLE, "VPP is stopping", &newest, &oldest);
 
   if (newest)
     cradle_queue_push_list (&cm->bridge.replies, newest, oldest);

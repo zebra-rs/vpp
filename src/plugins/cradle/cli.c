@@ -2,9 +2,12 @@
  * Copyright (c) 2026 Kunihiro Ishiguro
  */
 
+#include <cradle/irb.h>
 #include <cradle/cradle.h>
+#include <cradle/l2.h>
 #include <cradle/l3.h>
 #include <cradle/srv6.h>
+#include <cradle/xc.h>
 
 static void
 show_cradle_nexthops (vlib_main_t *vm)
@@ -29,8 +32,15 @@ show_cradle_ports (vlib_main_t *vm)
   cradle_table_t *t;
 
   pool_foreach (port, lm->ports)
-    vlib_cli_output (vm, "port %s: %U, table %u", port->name, format_vnet_sw_if_index_name,
-		     vnet_get_main (), port->sw_if_index, port->table_id);
+    {
+      if (port->is_l2)
+	vlib_cli_output (vm, "port %s: %U, bridge domain %u", port->name,
+			 format_vnet_sw_if_index_name, vnet_get_main (), port->sw_if_index,
+			 port->bd_id);
+      else
+	vlib_cli_output (vm, "port %s: %U, table %u", port->name, format_vnet_sw_if_index_name,
+			 vnet_get_main (), port->sw_if_index, port->table_id);
+    }
 
   pool_foreach (t, lm->tables)
     vlib_cli_output (vm, "table %u: ip4 fib %u, ip6 fib %u", t->table_id,
@@ -53,6 +63,8 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   cradle_main_t *cm = &cradle_main;
   cradle_l3_main_t *lm = &cradle_l3_main;
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l2_main_t *l2m = &cradle_l2_main;
+  cradle_xc_main_t *xm = &cradle_xc_main;
   u32 state = cm->is_started ? cradle_bridge_get_state (&cm->bridge) : CRADLE_SERVER_STOPPED;
 
   if (unformat (input, "nexthops"))
@@ -68,6 +80,18 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (unformat (input, "sids"))
     {
       show_cradle_sids (vm);
+      return 0;
+    }
+  if (unformat (input, "l2"))
+    {
+      cradle_l2_show (vm);
+      cradle_irb_show (vm);
+      cradle_xc_show (vm);
+      return 0;
+    }
+  if (unformat (input, "fdb"))
+    {
+      cradle_l2_show_fdb (vm);
       return 0;
     }
 
@@ -131,6 +155,27 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
     }
   vlib_cli_output (vm, "ports:         %u, %u tables, %lu moves of an interface",
 		   pool_elts (lm->ports), pool_elts (lm->tables), lm->n_port_binds);
+  if (pool_elts (l2m->bds) || l2m->n_fdb_adds || l2m->n_watches || l2m->n_tunnel_adds)
+    {
+      vlib_cli_output (vm, "bridging:      %u bridge domains, %u ports, %u remotes",
+		       pool_elts (l2m->bds), l2m->n_ports, pool_elts (l2m->remotes));
+      vlib_cli_output (vm, "               %u tunnels, %lu made, %lu removed, %lu failed",
+		       l2m->n_tunnels, l2m->n_tunnel_adds, l2m->n_tunnel_dels,
+		       l2m->n_tunnel_errors);
+      vlib_cli_output (vm,
+		       "               %u addresses set, %lu added, %lu deleted, %lu not there, "
+		       "%lu failed",
+		       pool_elts (l2m->fdb), l2m->n_fdb_adds, l2m->n_fdb_dels,
+		       l2m->n_fdb_dels_absent, l2m->n_fdb_errors);
+      vlib_cli_output (vm,
+		       "               %u addresses learned, %lu learned, %lu aged, %u watchers, "
+		       "%lu scans",
+		       pool_elts (l2m->learned), l2m->n_learns, l2m->n_ages, l2m->n_watchers,
+		       l2m->n_scans);
+    }
+  if (pool_elts (xm->xcs) || xm->n_adds || xm->n_errors)
+    vlib_cli_output (vm, "xconnects:     %u, %lu set, %lu deleted, %lu not there, %lu failed",
+		     pool_elts (xm->xcs), xm->n_adds, xm->n_dels, xm->n_dels_absent, xm->n_errors);
   vlib_cli_output (vm, "neighbours:    %lu set", lm->n_neighbor_sets);
   vlib_cli_output (vm, "flushes:       %lu, %lu routes removed%s", lm->n_flushes,
 		   lm->n_flushed_routes, lm->is_flushing ? ", one is at work" : "");
@@ -145,6 +190,6 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 
 VLIB_CLI_COMMAND (show_cradle_command, static) = {
   .path = "show cradle",
-  .short_help = "show cradle [nexthops|ports|sids]",
+  .short_help = "show cradle [nexthops|ports|sids|l2|fdb]",
   .function = show_cradle_command_fn,
 };

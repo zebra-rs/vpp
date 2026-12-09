@@ -413,10 +413,8 @@ void l2fib_clear_table (void);
 
 void l2fib_table_init (void);
 
-void
-l2fib_add_entry (const u8 * mac,
-		 u32 bd_index,
-		 u32 sw_if_index, l2fib_entry_result_flags_t flags);
+__clib_export void l2fib_add_entry (const u8 *mac, u32 bd_index, u32 sw_if_index,
+				    l2fib_entry_result_flags_t flags);
 
 static inline void
 l2fib_add_filter_entry (const u8 * mac, u32 bd_index)
@@ -426,19 +424,18 @@ l2fib_add_filter_entry (const u8 * mac, u32 bd_index)
 		    L2FIB_ENTRY_RESULT_FLAG_STATIC));
 }
 
-u32 l2fib_del_entry (const u8 * mac, u32 bd_index, u32 sw_if_index);
+__clib_export u32 l2fib_del_entry (const u8 *mac, u32 bd_index, u32 sw_if_index);
 
 void l2fib_start_ager_scan (vlib_main_t * vm);
 
-void l2fib_flush_int_mac (vlib_main_t * vm, u32 sw_if_index);
+__clib_export void l2fib_flush_int_mac (vlib_main_t *vm, u32 sw_if_index);
 
-void l2fib_flush_bd_mac (vlib_main_t * vm, u32 bd_index);
+__clib_export void l2fib_flush_bd_mac (vlib_main_t *vm, u32 bd_index);
 
-void l2fib_flush_all_mac (vlib_main_t * vm);
+__clib_export void l2fib_flush_all_mac (vlib_main_t *vm);
 
-void
-l2fib_table_dump (u32 bd_index, l2fib_entry_key_t ** l2fe_key,
-		  l2fib_entry_result_t ** l2fe_res);
+__clib_export void l2fib_table_dump (u32 bd_index, l2fib_entry_key_t **l2fe_key,
+				     l2fib_entry_result_t **l2fe_res);
 
 u8 *format_vnet_sw_if_index_name_with_NA (u8 *s, va_list *args)
   __clib_va_args ("vnet_main_t *, u32");

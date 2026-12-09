@@ -7,6 +7,7 @@
    section. */
 
 #include <cradle/cradle.h>
+#include <cradle/l2.h>
 #include <cradle/srv6.h>
 
 #include <vnet/ip/ip.h>
@@ -16,7 +17,7 @@ cradle_config (vlib_main_t *vm, unformat_input_t *input)
 {
   clib_error_t *err = 0;
   ip6_address_t prefix;
-  u32 prefix_len;
+  u32 prefix_len, age;
   char *name;
 
   while (err == 0 && unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
@@ -29,6 +30,8 @@ cradle_config (vlib_main_t *vm, unformat_input_t *input)
       else if (unformat (input, "srv6-bsid-prefix %U/%u", unformat_ip6_address, &prefix,
 			 &prefix_len))
 	err = cradle_srv6_set_bsid_prefix (&prefix, prefix_len);
+      else if (unformat (input, "l2-mac-age %u", &age))
+	err = cradle_l2_set_mac_age (age);
       else
 	err = clib_error_return (0, "unknown input '%U'", format_unformat_error, input);
     }
@@ -42,6 +45,7 @@ typedef struct
 {
   u8 *socket_name;
   u8 *srv6_bsid_prefix;
+  u32 l2_mac_age;
 } cradle_yaml_config_t;
 
 static clib_config_field_t cradle_yaml_config_fields[] = CLIB_CONFIG_FIELDS (
@@ -52,7 +56,11 @@ static clib_config_field_t cradle_yaml_config_fields[] = CLIB_CONFIG_FIELDS (
   CLIB_CONFIG_VALUE (
     "srv6-bsid-prefix", cradle_yaml_config_t, srv6_bsid_prefix, clib_config_type_string,
     .help = "IPv6 prefix, /96 or shorter, of the addresses by which VPP names the nexthops "
-	    "with SRv6 segments, fd63:7261:646c:6500::/64 if not given"));
+	    "with SRv6 segments, fd63:7261:646c:6500::/64 if not given"),
+  CLIB_CONFIG_VALUE (
+    "l2-mac-age", cradle_yaml_config_t, l2_mac_age, clib_config_type_uint, .absent_is_ones = 1,
+    .help = "minutes after which a bridge domain forgets an address it learned and which sent "
+	    "nothing since, 0 for never, 5 if not given"));
 
 static clib_error_t *
 cradle_yaml_config_apply (vlib_main_t *vm, void *data)
@@ -82,6 +90,9 @@ cradle_yaml_config_apply (vlib_main_t *vm, void *data)
 	  clib_error_return (0, "srv6-bsid-prefix '%v' is not an IPv6 prefix", c->srv6_bsid_prefix);
       unformat_free (&in);
     }
+
+  if (err == 0 && c->l2_mac_age != ~0)
+    err = cradle_l2_set_mac_age (c->l2_mac_age);
 
   return err;
 }

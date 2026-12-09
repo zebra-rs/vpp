@@ -38,9 +38,12 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/irb.h>
+#include <cradle/l2.h>
 #include <cradle/l3.h>
 #include <cradle/mpls_dpo.h>
 #include <cradle/srv6.h>
+#include <cradle/xc.h>
 
 #include <vlib/unix/plugin.h>
 #include <vnet/fib/fib_entry.h>
@@ -330,8 +333,8 @@ static lcp_itf_pair_vft_t l3_pair_vft = {
 };
 
 /* The first label: VPP has no MPLS table until one is made. */
-static void
-l3_mpls_start (vlib_main_t *vm)
+void
+cradle_l3_mpls_start (vlib_main_t *vm)
 {
   cradle_l3_main_t *lm = &cradle_l3_main;
 
@@ -525,7 +528,7 @@ l3_port_bind (vlib_main_t *vm, u32 sw_if_index, u32 table_id, l3_err_t *e)
   return rv;
 }
 
-static cradle_port_t *
+cradle_port_t *
 l3_port_find (const char *name)
 {
   cradle_l3_main_t *lm = &cradle_l3_main;
@@ -577,20 +580,66 @@ cradle_l3_set_port (vlib_main_t *vm, cradle_req_t *r)
   lcp_itf_pair_t *lip;
   l3_err_t e;
 
-  if (!r->set_port.l3)
-    {
-      cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "bridged ports are not implemented by VPP");
-      return;
-    }
-
-  if ((lip = l3_pair_find (0, name, &e)) == 0 ||
-      l3_port_bind (vm, lip->lip_phy_sw_if_index, r->set_port.vrf_id, &e) < 0)
+  if ((lip = l3_pair_find (0, name, &e)) == 0)
     {
       cradle_req_fail (r, e.status, e.msg);
       return;
     }
 
-  if ((port = l3_port_find (name)) == 0)
+  port = l3_port_find (name);
+
+  /* A bridged port: its interface joins the bridge domain, and leaves the
+     table it was routed in. */
+  if (!r->set_port.l3)
+    {
+      int is_new = port == 0;
+
+      if (cradle_xc_port_is_used (lip->lip_phy_sw_if_index))
+	{
+	  cradle_req_fail (r, CRADLE_STATUS_FAILED_PRECONDITION,
+			   "the port is cross-connected, and cannot be one of a bridge domain "
+			   "as well");
+	  return;
+	}
+
+      if (is_new)
+	{
+	  pool_get_zero (lm->ports, port);
+	  port->name = format (0, "%s%c", name, 0);
+	  hash_set_mem (lm->port_by_name, port->name, port - lm->ports);
+	  port->sw_if_index = lip->lip_phy_sw_if_index;
+	}
+      else if (!port->is_l2)
+	{
+	  if (l3_port_unbind (vm, port, &e) < 0)
+	    log_err ("port %s: %s", name, e.msg);
+	  port->table_id = 0;
+	}
+
+      if (cradle_l2_port_join (vm, port, lip->lip_phy_sw_if_index, lip->lip_vif_index,
+			       r->set_port.vlan, &e) < 0)
+	{
+	  cradle_req_fail (r, e.status, e.msg);
+	  if (is_new)
+	    l3_port_free (port);
+	  return;
+	}
+
+      port->epoch = lm->epoch;
+      return;
+    }
+
+  /* a port which was bridged is routed from now on */
+  if (port)
+    cradle_l2_port_leave (vm, port);
+
+  if (l3_port_bind (vm, lip->lip_phy_sw_if_index, r->set_port.vrf_id, &e) < 0)
+    {
+      cradle_req_fail (r, e.status, e.msg);
+      return;
+    }
+
+  if (port == 0)
     {
       pool_get_zero (lm->ports, port);
       port->name = format (0, "%s%c", name, 0);
@@ -613,6 +662,7 @@ cradle_l3_del_port (vlib_main_t *vm, cradle_req_t *r)
   if (port == 0)
     return;
 
+  cradle_l2_port_leave (vm, port);
   if (l3_port_unbind (vm, port, &e) < 0)
     cradle_req_fail (r, e.status, e.msg);
 
@@ -695,10 +745,14 @@ cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
   nh->epoch = lm->epoch;
 
   if (vec_len (nh->labels))
-    l3_mpls_start (vm);
+    cradle_l3_mpls_start (vm);
 
   if (cradle_srv6_nexthop_set (vm, nh, r->set_nexthop.segs, r->set_nexthop.n_segs,
 			       r->set_nexthop.srv6_mode, &e) < 0)
+    cradle_req_fail (r, e.status, e.msg);
+
+  if (cradle_irb_nexthop_set (vm, nh, r->set_nexthop.has_vxlan ? &r->set_nexthop.vxlan_vtep : 0,
+			      r->set_nexthop.vxlan_vni, r->set_nexthop.vxlan_rmac, &e) < 0)
     cradle_req_fail (r, e.status, e.msg);
 }
 
@@ -727,8 +781,6 @@ format_cradle_nh_encap (u8 *s, va_list *args)
 
   if (encap & CRADLE_NH_ENCAP_GTP)
     return format (s, "a GTP-U tunnel");
-  if (encap & CRADLE_NH_ENCAP_VXLAN)
-    return format (s, "a VXLAN tunnel");
   return format (s, "nothing");
 }
 
@@ -764,6 +816,7 @@ format_cradle_nexthop (u8 *s, va_list *args)
       if (!nh->has_policy)
 	s = format (s, ", which VPP did not take");
     }
+  s = format (s, "%U", format_cradle_irb_nexthop, nh);
   if (nh->encap)
     s = format (s, " needs %U", format_cradle_nh_encap, (u32) nh->encap);
   if (nh->backup_id)
@@ -843,6 +896,10 @@ l3_nexthop_path (cradle_nexthop_t *nh, fib_protocol_t nh_proto, const cradle_tab
     return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
 		    "nexthop %u has segments, which a labelled packet is not given yet", nh->id);
 
+  if (nh->irb_remote)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "nexthop %u routes into an L3 VNI, which a labelled packet cannot", nh->id);
+
   if (nh->oif_index || nh->oif)
     {
       lcp_itf_pair_t *lip = l3_pair_find (nh->oif_index, (char *) nh->oif, e);
@@ -903,8 +960,13 @@ l3_route_add_path (cradle_nexthop_t *nh, cradle_table_t *t, fib_protocol_t route
 		    "nexthop %u needs %U, which VPP does not do yet", nh->id,
 		    format_cradle_nh_encap, (u32) nh->encap);
 
-  if (has_segs ? cradle_srv6_nexthop_path (nh, route_proto, &path, e) < 0 :
-		 l3_nexthop_path (nh, route_proto, t, &path, e) < 0)
+  if (nh->irb_remote)
+    {
+      cradle_irb_nexthop_path (nh, &path);
+      labels = 0;
+    }
+  else if (has_segs ? cradle_srv6_nexthop_path (nh, route_proto, &path, e) < 0 :
+		      l3_nexthop_path (nh, route_proto, t, &path, e) < 0)
     return -1;
 
   /* A path which is there twice is one path with twice the weight. The FIB
@@ -995,6 +1057,28 @@ l3_route_add (vlib_main_t *vm, const cradle_route_t *rt, l3_err_t *e)
 	eflags |= FIB_ENTRY_FLAG_ATTACHED;
 	break;
       }
+
+  /* A route of the default table to one address, by a gateway and without
+     a label, is taken for what a label-switched path ends in: the gateway
+     is the router of the address, or the one before it, to which the label
+     of the path is not sent (zebra-rs leaves it out of the nexthop). The
+     path gets the label which says so. A packet goes as it would without,
+     and what has a label of its own and is sent to that address goes to the
+     gateway under that label alone: the frames of a bridge domain to a PE
+     which is the neighbour, see l2.c. Without it VPP drops them, as a path
+     without a label is one no labelled packet may take. */
+  if (rt->table_id == 0 && pfx.fp_len == (pfx.fp_proto == FIB_PROTOCOL_IP4 ? 32 : 128))
+    vec_foreach (p, lm->paths)
+      if (p->frp_label_stack == 0 && p->frp_sw_if_index != ~0 &&
+	  !ip46_address_is_zero (&p->frp_addr))
+	{
+	  fib_mpls_label_t null = {
+	    .fml_value = MPLS_IETF_IMPLICIT_NULL_LABEL,
+	    .fml_mode = FIB_MPLS_LSP_MODE_PIPE,
+	  };
+
+	  vec_add1 (p->frp_label_stack, null);
+	}
 
   /* Segments lead to no interface, and VPP drops a packet to an address of
      its own from a source it reaches through none. That check is not for
@@ -1144,6 +1228,11 @@ cradle_l3_del_route (vlib_main_t *vm, cradle_req_t *r)
  *  - The action is to pop into a table: the label of a VRF. One entry, for
  *    the last label, and the packet under it is looked up in that table.
  *
+ *  - The action is to pop into a bridge domain: the label of an EVPN
+ *    instance. One entry, for the last label. What is under it is a frame,
+ *    which comes in at the interface the bridge domain has for that, see
+ *    cradle_l2_label_join(), and is bridged from there.
+ *
  * A packet which is looked up may be of either family, see mpls_dpo.h.
  */
 
@@ -1199,6 +1288,8 @@ l3_ilm_free (cradle_ilm_t *ilm)
 
   if (nh)
     nh->n_routes--;
+  if (ilm->kind == CRADLE_ILM_BRIDGE)
+    cradle_l2_label_leave (vlib_get_main (), ilm->bd_id);
   hash_unset (lm->ilm_by_label, ilm->label);
   pool_put (lm->ilms, ilm);
 }
@@ -1230,9 +1321,11 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     .payload = DPO_PROTO_IP4,
   };
   fib_route_path_t path = {};
+  u32 bd_sw_if_index = ~0;
   cradle_nexthop_t *nh;
   cradle_table_t *t;
   fib_prefix_t pfx;
+  int rv = 0;
 
   if (new.label < CRADLE_LABEL_MIN_UNRESERVED || new.label > CRADLE_LABEL_MAX)
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
@@ -1243,10 +1336,8 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     case CRADLE_MPLS_OP_SWAP:
     case CRADLE_MPLS_OP_POP:
     case CRADLE_MPLS_OP_POP_L3:
-      break;
     case CRADLE_MPLS_OP_POP_L2:
-      return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
-		      "label %u: pops into a bridge domain, which VPP does not do yet", new.label);
+      break;
     default:
       return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "label %u: %u is not an action", new.label,
 		      r->add_ilm.action);
@@ -1256,12 +1347,25 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "label %u: nexthop %u is not set", new.label,
 		    new.nexthop_id);
 
-  if (new.action == CRADLE_MPLS_OP_POP_L3)
+  if (new.action == CRADLE_MPLS_OP_POP_L2)
+    {
+      /* the contract has the bridge domain where a table is otherwise */
+      new.kind = CRADLE_ILM_BRIDGE;
+      new.bd_id = r->add_ilm.table_id;
+      new.payload = DPO_PROTO_ETHERNET;
+    }
+  else if (new.action == CRADLE_MPLS_OP_POP_L3)
     {
       new.kind = CRADLE_ILM_LOOKUP;
       new.table_id = r->add_ilm.table_id;
       new.is_uniform = r->add_ilm.is_uniform;
     }
+  /* a nexthop into an L3 VNI has no gateway of its own, and would be taken
+     for none at all below */
+  else if (nh->irb_remote)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "label %u: nexthop %u routes into an L3 VNI, which a labelled packet cannot",
+		    new.label, new.nexthop_id);
   else if (nh->has_gateway || nh->oif_index || nh->oif || vec_len (nh->labels))
     {
       new.kind = CRADLE_ILM_PATH;
@@ -1279,14 +1383,23 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "label %u: %u is not the id of a table",
 		    new.label, new.table_id);
 
-  /* before anything is changed: the nexthop may not make a path */
-  if (new.kind == CRADLE_ILM_PATH && l3_nexthop_path (nh, FIB_PROTOCOL_IP4, t, &path, e) < 0)
+  /* before anything is changed: the nexthop may not make a path, and the id
+     may not be one of a bridge domain */
+  if (new.kind == CRADLE_ILM_PATH)
+    rv = l3_nexthop_path (nh, FIB_PROTOCOL_IP4, t, &path, e);
+  else if (new.kind == CRADLE_ILM_BRIDGE)
+    rv = cradle_l2_label_join (vm, new.bd_id, &bd_sw_if_index, e);
+
+  if (rv < 0)
     {
       l3_err_set_msg (e, format (0, "label %u: %s", new.label, e->msg));
       return -1;
     }
 
-  l3_mpls_start (vm);
+  cradle_l3_mpls_start (vm);
+
+  /* a cross-connect whose frames came in under the label has it no more */
+  cradle_xc_label_release (vm, new.label);
 
   /* A label which is set again is changed in place where that can be done,
      so that it forwards meanwhile. An entry of another kind, or for another
@@ -1315,6 +1428,20 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
 	fib_table_entry_update (lm->mpls_fib_index, &pfx, lm->fib_src, FIB_ENTRY_FLAG_NONE,
 				lm->paths);
       }
+    }
+  else if (new.kind == CRADLE_ILM_BRIDGE)
+    {
+      path.frp_proto = DPO_PROTO_ETHERNET;
+      path.frp_sw_if_index = bd_sw_if_index;
+      path.frp_flags = FIB_ROUTE_PATH_INTF_RX;
+      path.frp_fib_index = ~0;
+      path.frp_weight = 1;
+
+      vec_reset_length (lm->paths);
+      vec_add1 (lm->paths, path);
+      l3_ilm_prefix (&new, MPLS_EOS, &pfx);
+      fib_table_entry_update (lm->mpls_fib_index, &pfx, lm->fib_src, FIB_ENTRY_FLAG_NONE,
+			      lm->paths);
     }
   else
     {
@@ -1354,6 +1481,9 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
 
       if (old)
 	old->n_routes--;
+      /* after the new bridge domain was joined: the same one stays */
+      if (ilm->kind == CRADLE_ILM_BRIDGE)
+	cradle_l2_label_leave (vm, ilm->bd_id);
     }
   else
     {
@@ -1395,6 +1525,20 @@ cradle_l3_del_ilm (vlib_main_t *vm, cradle_req_t *r)
   l3_ilm_remove (ilm, 0);
   l3_ilm_free (ilm);
   lm->n_ilm_dels++;
+}
+
+/* A label which a cross-connect takes is no longer what AddIlm said: the
+   last one to say what a label is is right, see xc.c. */
+void
+cradle_l3_label_release (vlib_main_t *vm, u32 label)
+{
+  cradle_ilm_t *ilm = l3_ilm_find (label);
+
+  if (ilm == 0)
+    return;
+
+  l3_ilm_remove (ilm, 0);
+  l3_ilm_free (ilm);
 }
 
 /*
@@ -1613,7 +1757,7 @@ l3_dump_ilms (cradle_req_t *r)
       de->is_ilm = 1;
       de->label = ilm->label;
       de->action = ilm->action;
-      de->table_id = ilm->table_id;
+      de->table_id = ilm->kind == CRADLE_ILM_BRIDGE ? ilm->bd_id : ilm->table_id;
       de->id = ilm->nexthop_id;
 
       if (r->dump.resolve && (nh = l3_nexthop_find (ilm->nexthop_id)))
@@ -1650,6 +1794,9 @@ cradle_l3_dump (vlib_main_t *vm, cradle_req_t *r)
       break;
     case CRADLE_DUMP_NEXTHOP:
       rv = l3_dump_nexthops (r);
+      break;
+    case CRADLE_DUMP_L2:
+      rv = cradle_l2_dump (vm, r);
       break;
     default:
       cradle_req_fail (r, CRADLE_STATUS_UNIMPLEMENTED, "VPP does not have this table yet");
@@ -1701,7 +1848,16 @@ cradle_l3_add_stats (cradle_req_t *r)
     if (cradle_req_add_stat (r, stats[i].name, stats[i].value) < 0)
       return -1;
 
-  return cradle_srv6_add_stats (r);
+  if (cradle_srv6_add_stats (r) < 0)
+    return -1;
+
+  if (cradle_irb_add_stats (r) < 0)
+    return -1;
+
+  if (cradle_xc_add_stats (r) < 0)
+    return -1;
+
+  return cradle_l2_add_stats (r);
 }
 
 /*
@@ -1714,9 +1870,10 @@ cradle_l3_is_empty (void)
   cradle_l3_main_t *lm = &cradle_l3_main;
 
   return lm->n_routes[FIB_PROTOCOL_IP4] + lm->n_routes[FIB_PROTOCOL_IP6] + pool_elts (lm->ilms) +
-	   pool_elts (cradle_srv6_main.sids) + pool_elts (lm->nexthops) + pool_elts (lm->groups) +
-	   pool_elts (lm->tables) + pool_elts (lm->ports) ==
-	 0;
+	     pool_elts (cradle_srv6_main.sids) + pool_elts (lm->nexthops) + pool_elts (lm->groups) +
+	     pool_elts (lm->tables) + pool_elts (lm->ports) ==
+	   0 &&
+	 cradle_l2_is_empty () && cradle_irb_is_empty () && cradle_xc_is_empty ();
 }
 
 void
@@ -1772,10 +1929,17 @@ l3_flush_step (vlib_main_t *vm, f64 deadline)
   vec_free (lm->route_pages);
   lm->n_routes[FIB_PROTOCOL_IP4] = lm->n_routes[FIB_PROTOCOL_IP6] = 0;
 
+  /* the cross-connects, with their tunnels and labels */
+  cradle_xc_flush (vm);
+
   /* The labels go. The MPLS table stays and so does MPLS on the interfaces:
      the next client is likely to want them again. */
   pool_foreach (ilm, lm->ilms)
-    l3_ilm_remove (ilm, 0);
+    {
+      l3_ilm_remove (ilm, 0);
+      if (ilm->kind == CRADLE_ILM_BRIDGE)
+	cradle_l2_label_leave (vm, ilm->bd_id);
+    }
   pool_free (lm->ilms);
   hash_free (lm->ilm_by_label);
 
@@ -1785,22 +1949,32 @@ l3_flush_step (vlib_main_t *vm, f64 deadline)
   pool_foreach (nh, lm->nexthops)
     {
       cradle_srv6_nexthop_free (nh);
+      cradle_irb_nexthop_free (vm, nh);
       vec_free (nh->oif);
       vec_free (nh->labels);
     }
   pool_free (lm->nexthops);
   hash_free (lm->nexthop_by_id);
 
+  /* the L3 VNIs, which no nexthop routes into any more */
+  cradle_irb_flush (vm);
+
   pool_foreach (g, lm->groups)
     vec_free (g->members);
   pool_free (lm->groups);
   hash_free (lm->group_by_id);
 
-  /* the interfaces leave the tables before the tables are given up */
+  /* The addresses and the remotes of the bridge domains go, and then the
+     ports: the bridged ones leave their bridge domains, which go with their
+     last port, and the routed ones leave the tables before the tables are
+     given up. */
+  cradle_l2_flush (vm);
+
   pool_foreach (port, lm->ports)
     {
       l3_err_t e;
 
+      cradle_l2_port_leave (vm, port);
       if (l3_port_unbind (vm, port, &e) < 0)
 	log_err ("flush: %s", e.msg);
       vec_free (port->name);
@@ -1855,6 +2029,7 @@ l3_nexthop_free (cradle_nexthop_t *nh)
 
   hash_unset (lm->nexthop_by_id, nh->id);
   cradle_srv6_nexthop_free (nh);
+  cradle_irb_nexthop_free (vlib_get_main (), nh);
   vec_free (nh->oif);
   vec_free (nh->labels);
   pool_put (lm->nexthops, nh);
@@ -1886,6 +2061,7 @@ l3_epoch_restart (void)
   pool_foreach (port, lm->ports)
     port->epoch = 0;
   cradle_srv6_epoch_restart ();
+  cradle_l2_epoch_restart ();
 
   lm->epoch = 0;
 }
@@ -1967,7 +2143,7 @@ l3_table_is_unused (cradle_table_t *t)
     if (ilm->kind == CRADLE_ILM_LOOKUP && ilm->table_id == t->table_id)
       return 0;
 
-  if (cradle_srv6_table_is_used (t->table_id))
+  if (cradle_srv6_table_is_used (t->table_id) || cradle_irb_table_is_used (t->table_id))
     return 0;
 
   FOR_EACH_FIB_IP_PROTOCOL (fproto)
@@ -2007,7 +2183,15 @@ l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
   /* and the SIDs, counted with them as well */
   r->resync_end.routes += cradle_srv6_sweep (vm, lm->epoch);
 
-  /* the ports which were not set again leave their tables */
+  /* and the cross-connects */
+  r->resync_end.routes += cradle_xc_sweep (vm, lm->epoch);
+
+  /* and the addresses of the bridge domains; with them go the slots, the
+     VNIs and the address of this VTEP which were not set again */
+  r->resync_end.routes += cradle_l2_sweep (vm, lm->epoch);
+
+  /* the ports which were not set again leave their tables and their bridge
+     domains */
   pool_foreach (port, lm->ports)
     if (port->epoch != lm->epoch)
       vec_add1 (stale, port - lm->ports);
@@ -2015,6 +2199,7 @@ l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
   vec_foreach (i, stale)
     {
       port = pool_elt_at_index (lm->ports, *i);
+      cradle_l2_port_leave (vm, port);
       if (l3_port_unbind (vm, port, &e) < 0)
 	log_err ("resync: %s", e.msg);
       l3_port_free (port);
@@ -2058,6 +2243,10 @@ l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
       l3_nexthop_free (pool_elt_at_index (lm->nexthops, *i));
       r->resync_end.nexthops++;
     }
+
+  /* The L3 VNIs which were not set again are set no more, and go once no
+     nexthop routes into them. */
+  cradle_irb_sweep (vm, lm->epoch);
 
   /* the tables which nothing is in any more */
   vec_reset_length (stale);
@@ -2147,7 +2336,7 @@ cradle_l3_start (vlib_main_t *vm)
       log_warn ("the linux-cp plugin is not loaded: calls which name an interface are refused");
     }
 
-  /* to enable MPLS on the interfaces which come later, see l3_mpls_start() */
+  /* to enable MPLS on the interfaces which come later, see cradle_l3_mpls_start() */
   if (lm->lcp_pair_register_vft)
     lm->lcp_pair_register_vft (&l3_pair_vft);
 

@@ -148,6 +148,14 @@ lcp_router_link_del (struct rtnl_link *rl, void *ctx)
   if (!lcp_auto_subint ())
     return;
 
+  /* A link which leaves a Linux bridge is told of with RTM_DELLINK of the
+   * bridge family: the port is gone, the link is not. */
+  if (AF_BRIDGE == rtnl_link_get_family (rl))
+    {
+      LCP_ROUTER_INFO ("ignore link del: %s left its bridge", rtnl_link_get_name (rl));
+      return;
+    }
+
   lipi = lcp_itf_pair_find_by_vif (rtnl_link_get_ifindex (rl));
 
   if (INDEX_INVALID != lipi)

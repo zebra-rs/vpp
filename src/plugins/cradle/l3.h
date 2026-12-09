@@ -29,6 +29,9 @@ typedef struct
   u16 epoch; /* of the resync it was last set in */
   u8 has_gateway;
   u8 is_ip6;	 /* the family of the gateway */
+  /* symmetric IRB: the router at another VTEP which the packets go to in a
+     VXLAN tunnel, its index plus one. See irb.c. */
+  u32 irb_remote;
   u8 encap;	 /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
   u8 srv6_mode;	 /* CRADLE_SRV6_MODE_* */
   u8 has_policy; /* the SR policy of the segments is there */
@@ -50,12 +53,16 @@ typedef struct
   u32 mfib_index[FIB_PROTOCOL_IP_MAX];
 } cradle_table_t;
 
+/* A port is routed, in a table, or bridged, in a bridge domain: see l2.c. */
 typedef struct
 {
   u8 *name; /* in Linux, a c-string */
   u32 sw_if_index;
   u32 table_id;
+  u32 bd_id; /* if is_l2 */
+  u32 vif;   /* of a bridged port: its ifindex in Linux */
   u16 epoch;
+  u8 is_l2;
 } cradle_port_t;
 
 /* What the plugin knows of a route beyond what the FIB of VPP has: the id it
@@ -77,6 +84,8 @@ typedef enum
   /* The label is popped and what is under it is looked up: another label,
      or a packet in a table. */
   CRADLE_ILM_LOOKUP,
+  /* The label is popped and the frame under it is bridged. */
+  CRADLE_ILM_BRIDGE,
 } cradle_ilm_kind_t;
 
 /* An incoming label. Beyond what the client said of it, it keeps what its
@@ -87,6 +96,7 @@ typedef struct
   u32 label;
   u32 nexthop_id;
   u32 table_id; /* of CRADLE_ILM_LOOKUP */
+  u32 bd_id;	/* of CRADLE_ILM_BRIDGE */
   u16 epoch;
   u8 action;	 /* CRADLE_MPLS_OP_* */
   u8 is_uniform; /* of CRADLE_MPLS_OP_POP_L3 */
@@ -173,6 +183,11 @@ extern cradle_l3_main_t cradle_l3_main;
    loaded. */
 void cradle_l3_start (vlib_main_t *vm);
 
+/* The first label: makes the MPLS table of VPP and lets MPLS in on the
+   interfaces. */
+void cradle_l3_mpls_start (vlib_main_t *vm);
+void cradle_l3_label_release (vlib_main_t *vm, u32 label);
+
 /* The calls. Each sets the status of the request. */
 void cradle_l3_set_port (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_del_port (vlib_main_t *vm, cradle_req_t *r);
@@ -210,7 +225,7 @@ int cradle_l3_resync_end (vlib_main_t *vm, cradle_req_t *r, f64 deadline);
 u8 *format_cradle_nexthop (u8 *s, va_list *args);
 
 /*
- * For the other files of the L3 calls, srv6.c.
+ * For the files of the other calls, srv6.c and l2.c.
  */
 
 typedef struct
@@ -228,6 +243,8 @@ void l3_mk_ip (const ip46_address_t *a, int is_ip6, u8 len, cradle_ip_t *ip);
 /* The pair of the interface which Linux names by its ifindex or, if that is
    0, by its name. 0 with the error set if there is none. */
 lcp_itf_pair_t *l3_pair_find (u32 oif_index, const char *oif, l3_err_t *e);
+
+cradle_port_t *l3_port_find (const char *name);
 
 cradle_table_t *l3_table_find (u32 table_id);
 
