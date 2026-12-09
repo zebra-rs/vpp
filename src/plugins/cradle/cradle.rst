@@ -8,25 +8,38 @@ VPP, so that a routing control plane which speaks that contract, zebra-rs,
 programs VPP without a daemon in between. The service is defined by
 ``proto/cradle.proto``.
 
-What the plugin executes is the routed part of the contract and the bridged
-part:
+What the plugin executes is the part of the contract which is a router's:
 
 * ports as routed interfaces in a VRF, nexthops and their groups, IPv4 and
   IPv6 routes, MPLS labels, those a nexthop puts on a packet and those a
   packet comes with, the local SIDs of SRv6 and the segments a nexthop puts
   on a packet, neighbours, and the dump of what it was given;
+* the backup of a nexthop, which VPP takes by itself when the interface of
+  the nexthop goes down: the repairs of TI-LFA, with labels or with
+  segments;
+* what the SRv6 of VPP does not do by itself: End.DT46, the flavors USP and
+  USD, a uN with a table, REPLACE-C-SID, End.M with the mirror routes of
+  egress protection, and End.Replicate with replication segments;
 * ports as interfaces of a bridge domain, and EVPN over VXLAN, over MPLS
   and over SRv6: the addresses behind another PE, where the flooded frames
   go, what VPP learned (``WatchFdb``), routing into an L3 VNI (symmetric
   IRB), and the cross-connects of VPWS;
 * what a bridge domain of VPP does not do by itself: Ethernet segments,
   which is EVPN with more than one PE at a site, and E-Tree, over each of
-  the three.
+  the three;
+* the tunnels of GTP-U of a mobile network, a nexthop which puts a packet
+  in one and the rules which take the packets of one out, without the
+  gtpu plugin;
+* the Echo function and the detection time of a session of BFD whose
+  control plane is the client's, with ``WatchBfd`` to say which went down,
+  without the bfd plugin.
 
-A call for anything else answers ``UNIMPLEMENTED``: the parts of the
-contract which are not those of a router.
+A call for anything else answers ``UNIMPLEMENTED``: the Kubernetes part of
+the contract, which is not a router's, and End.B6.Encaps.
 
-The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
+The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs, and how
+to build, configure and run zebra-rs with this plugin is in the VPP chapter
+of its book, ``book/src/ch-19-00-vpp.md``.
 
 Building
 --------
