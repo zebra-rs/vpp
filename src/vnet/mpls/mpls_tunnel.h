@@ -95,15 +95,12 @@ typedef struct mpls_tunnel_t_
  * @brief Create a new MPLS tunnel
  * @return the SW Interface index of the newly created tuneel
  */
-extern u32 vnet_mpls_tunnel_create (u8 l2_only,
-                                    u8 is_multicast,
-                                    u8 *description);
+extern __clib_export u32 vnet_mpls_tunnel_create (u8 l2_only, u8 is_multicast, u8 *description);
 
 /**
  * @brief Add a path to an MPLS tunnel
  */
-extern void vnet_mpls_tunnel_path_add (u32 sw_if_index,
-                                       fib_route_path_t *rpath);
+extern __clib_export void vnet_mpls_tunnel_path_add (u32 sw_if_index, fib_route_path_t *rpath);
 
 /**
  * @brief remove a path from a tunnel.
@@ -115,14 +112,14 @@ extern int vnet_mpls_tunnel_path_remove (u32 sw_if_index,
 /**
  * @brief return the tunnel index from the sw_if_index
  */
-extern int vnet_mpls_tunnel_get_index (u32 sw_if_index);
+extern __clib_export int vnet_mpls_tunnel_get_index (u32 sw_if_index);
 
 /**
  * @brief Delete an MPLS tunnel
  */
-extern void vnet_mpls_tunnel_del (u32 sw_if_index);
+extern __clib_export void vnet_mpls_tunnel_del (u32 sw_if_index);
 
-extern const mpls_tunnel_t *mpls_tunnel_get(u32 index);
+extern __clib_export const mpls_tunnel_t *mpls_tunnel_get (u32 index);
 
 /**
  * @brief Callback function invoked while walking MPLS tunnels
