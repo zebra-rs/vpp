@@ -13,6 +13,8 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/es.h>
+#include <cradle/etree.h>
 #include <cradle/l2.h>
 #include <cradle/l3.h>
 #include <cradle/srv6.h>
@@ -130,6 +132,26 @@ format_cradle_op (u8 *s, va_list *args)
       return format (s, "DelXconnect");
     case CRADLE_OP_WATCH_FDB:
       return format (s, "WatchFdb");
+    case CRADLE_OP_SET_ES:
+      return format (s, "SetEthernetSegment");
+    case CRADLE_OP_DEL_ES:
+      return format (s, "DelEthernetSegment");
+    case CRADLE_OP_SET_ES_ROLE:
+      return format (s, "SetEsRole");
+    case CRADLE_OP_SET_ES_PEERS:
+      return format (s, "SetEsPeers");
+    case CRADLE_OP_SET_ES_NHG:
+      return format (s, "SetEsNhg");
+    case CRADLE_OP_SET_ETREE_ROLE:
+      return format (s, "SetEtreeRole");
+    case CRADLE_OP_SET_ETREE_LEAF_LABEL:
+      return format (s, "SetEtreeLeafLabel");
+    case CRADLE_OP_SET_ETREE_LEAF_ARG:
+      return format (s, "SetEtreeLeafArg");
+    case CRADLE_OP_SET_ETREE_REMOTE:
+      return format (s, "SetEtreeRemote");
+    case CRADLE_OP_SET_ETREE_ROOT_ONLY:
+      return format (s, "SetEtreeRootOnly");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -320,6 +342,36 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
     case CRADLE_OP_DEL_XCONNECT:
       cradle_xc_del (vm, r);
       break;
+    case CRADLE_OP_SET_ES:
+      cradle_es_set (vm, r);
+      break;
+    case CRADLE_OP_DEL_ES:
+      cradle_es_del (vm, r);
+      break;
+    case CRADLE_OP_SET_ES_ROLE:
+      cradle_es_set_role (vm, r);
+      break;
+    case CRADLE_OP_SET_ES_PEERS:
+      cradle_es_set_peers (vm, r);
+      break;
+    case CRADLE_OP_SET_ES_NHG:
+      cradle_es_set_nhg (vm, r);
+      break;
+    case CRADLE_OP_SET_ETREE_ROLE:
+      cradle_etree_set_role (vm, r);
+      break;
+    case CRADLE_OP_SET_ETREE_LEAF_LABEL:
+      cradle_etree_set_leaf_label (vm, r);
+      break;
+    case CRADLE_OP_SET_ETREE_LEAF_ARG:
+      cradle_etree_set_leaf_arg (vm, r);
+      break;
+    case CRADLE_OP_SET_ETREE_REMOTE:
+      cradle_etree_set_remote (vm, r);
+      break;
+    case CRADLE_OP_SET_ETREE_ROOT_ONLY:
+      cradle_etree_set_root_only (vm, r);
+      break;
     case CRADLE_OP_WATCH_FDB:
       /* it comes back for its next part, which is a call again */
       r->is_started = 0;
@@ -337,7 +389,12 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
   if (r->status == CRADLE_STATUS_OK)
     cm->n_ok++;
   else
-    cm->n_failed++;
+    {
+      /* the client is told, and so is who reads the log of VPP */
+      log_notice ("%U failed with status %u: %s", format_cradle_op, (int) r->op, (u32) r->status,
+		  r->error);
+      cm->n_failed++;
+    }
 
   return CRADLE_CALL_DONE;
 }

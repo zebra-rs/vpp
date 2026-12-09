@@ -27,6 +27,8 @@
 
 #include <cradle/cradle.h>
 #include <cradle/srv6.h>
+#include <cradle/l2.h>
+#include <cradle/xc.h>
 
 #include <vnet/fib/fib_table.h>
 
@@ -88,6 +90,13 @@ format_cradle_sid (u8 *s, va_list *args)
     s = format (s, " block %u", sid->lb_bits);
   if (sid->has_table)
     s = format (s, " table %u", sid->table_id);
+  if (sid->has_bd)
+    s = format (s, " bridge domain %u", sid->table_id);
+  if (sid->is_xc)
+    s = format (s, " of a cross-connect, at %U", format_vnet_sw_if_index_name, vnet_get_main (),
+		sid->sw_if_index);
+  if (sid->arg_bits)
+    s = format (s, " argument %u bits", sid->arg_bits);
   if (sid->has_nh)
     s = format (s, " via %U", format_ip46_address, &sid->nh, IP46_TYPE_ANY);
   if (sid->oif_index && (sid->has_nh || sid->nexthop_id))
@@ -209,6 +218,94 @@ const static char *const *const srv6_dt46_nodes[DPO_PROTO_NUM] = {
 };
 
 /*
+ * End.DT2U and End.DT2M: the SID of a bridge domain. What is sent to it is
+ * a frame of the bridge domain in an IPv6 packet, which the node of
+ * srv6_node.c takes out and gives to the bridge domain as a frame which
+ * came in at the interface the bridge domain has for that, see
+ * cradle_l2_sid_join(). VPP has neither behaviour.
+ *
+ * The two are one here: the bridge domain floods a frame or sends it to
+ * the address it is for by what it knows, as with a label of MPLS. A SID
+ * may have an argument behind it, which says that a leaf of an E-Tree sent
+ * the frame, see etree.h.
+ *
+ * End.DX2 and End.DX2V, the SID of a cross-connect, is the same with no
+ * bridge domain: the frame comes in at the interface the port is connected
+ * to, see xc.c. Such a SID is made with its cross-connect, and not by
+ * AddLocalSid. VPP has End.DX2, which gives the frame to the output of an
+ * interface: the one here is as the other ways of a cross-connect are, the
+ * frame of a VLAN keeps its tag, and each service has a SID of its own, so
+ * that the table of End.DX2V is not needed.
+ */
+
+static int
+srv6_dt2_creation (ip6_sr_localsid_t *ls)
+{
+  return ls->plugin_mem ? 0 : -1;
+}
+
+static int
+srv6_dt2_removal (ip6_sr_localsid_t *ls)
+{
+  clib_mem_free (ls->plugin_mem);
+  ls->plugin_mem = 0;
+  return 0;
+}
+
+static u8 *
+format_srv6_dt2 (u8 *s, va_list *args)
+{
+  cradle_srv6_dt2_t *d = va_arg (*args, void *);
+
+  if (d->bd_id == ~0)
+    return format (s, "Cross-connect: of %U", format_vnet_sw_if_index_name, vnet_get_main (),
+		   d->port_sw_if_index);
+
+  s = format (s, "Bridge domain: %u", d->bd_id);
+  if (d->arg_bits)
+    s = format (s, ", an argument of %u bits", d->arg_bits);
+  return s;
+}
+
+/* A bridge domain of the plugin is one a client asked for: the operator has
+   no such SID of their own. */
+static uword
+unformat_srv6_dt2 (unformat_input_t *input, va_list *args)
+{
+  return 0;
+}
+
+static u8 *
+format_srv6_dt2_dpo (u8 *s, va_list *args)
+{
+  index_t index = va_arg (*args, index_t);
+  CLIB_UNUSED (u32 indent) = va_arg (*args, u32);
+  ip6_sr_localsid_t *ls = pool_elt_at_index (sr_main.localsids, index);
+  cradle_srv6_dt2_t *d = ls->plugin_mem;
+
+  if (d->bd_id == ~0)
+    return format (s, "cradle-srv6-end-dt2: cross-connect, at %U", format_vnet_sw_if_index_name,
+		   vnet_get_main (), d->sw_if_index);
+  return format (s, "cradle-srv6-end-dt2: bridge domain index %u, at %U", d->bd_index,
+		 format_vnet_sw_if_index_name, vnet_get_main (), d->sw_if_index);
+}
+
+const static dpo_vft_t srv6_dt2_dpo_vft = {
+  .dv_lock = srv6_dt46_dpo_lock,
+  .dv_unlock = srv6_dt46_dpo_unlock,
+  .dv_format = format_srv6_dt2_dpo,
+};
+
+const static char *const srv6_dt2_ip6_nodes[] = {
+  "cradle-srv6-end-dt2",
+  NULL,
+};
+
+const static char *const *const srv6_dt2_nodes[DPO_PROTO_NUM] = {
+  [DPO_PROTO_IP6] = srv6_dt2_ip6_nodes,
+};
+
+/*
  * Local SIDs
  */
 
@@ -245,6 +342,8 @@ srv6_sid_remove (cradle_sid_t *sid)
   if (rv)
     log_err ("SID %U/%u: VPP did not have it, error %d", format_ip6_address, &sid->addr, sid->len,
 	     rv);
+  if (sid->has_bd)
+    cradle_l2_sid_leave (vlib_get_main (), sid->table_id);
 
   srv6_sid_key (&sid->addr, sid->len, &key);
   if ((hp = hash_get_pair_mem (tm->sid_by_key, &key)))
@@ -383,6 +482,22 @@ srv6_sid_args (vlib_main_t *vm, cradle_sid_t *sid, srv6_sid_args_t *a, l3_err_t 
       a->sw_if_index = ~0;
       return 0;
 
+    case CRADLE_SRV6_BH_END_DT2U:
+    case CRADLE_SRV6_BH_END_DT2M:
+      /* the bridge domain is joined when the SID is made */
+      if (sid->arg_bits > 32 || sid->len + sid->arg_bits > 128)
+	return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+			"an argument of %u bits behind a SID of %u bits", sid->arg_bits, sid->len);
+      a->behavior = tm->dt2_behavior;
+      sid->has_bd = 1;
+      return 0;
+
+    case CRADLE_SRV6_BH_END_DX2:
+    case CRADLE_SRV6_BH_END_DX2V:
+      return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		      "%U is the SID of a cross-connect, and is set with it",
+		      format_cradle_srv6_behavior, (u32) sid->behavior);
+
     case CRADLE_SRV6_BH_END_DX4:
       a->behavior = SR_BEHAVIOR_DX4;
       return srv6_sid_adjacency (sid, 0, a, e);
@@ -401,7 +516,7 @@ static int
 srv6_sid_is_same (const cradle_sid_t *a, const cradle_sid_t *b)
 {
   return a->behavior == b->behavior && a->flavors == b->flavors && a->lb_bits == b->lb_bits &&
-	 a->table_id == b->table_id && a->oif_index == b->oif_index &&
+	 a->arg_bits == b->arg_bits && a->table_id == b->table_id && a->oif_index == b->oif_index &&
 	 a->nexthop_id == b->nexthop_id && a->has_nh == b->has_nh &&
 	 a->sw_if_index == b->sw_if_index && ip46_address_is_equal (&a->nh, &b->nh);
 }
@@ -412,6 +527,8 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   cradle_srv6_main_t *tm = &cradle_srv6_main;
   cradle_l3_main_t *lm = &cradle_l3_main;
   cradle_srv6_dt46_t *dt46 = 0;
+  cradle_srv6_dt2_t *dt2 = 0;
+  void *mem;
   cradle_sid_t *sid, new = {
     .len = r->add_local_sid.sid.len,
     .behavior = r->add_local_sid.behavior,
@@ -423,6 +540,7 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     .has_nh = r->add_local_sid.has_nh6,
     .epoch = lm->epoch,
   };
+  u32 behavior = r->add_local_sid.behavior;
   srv6_sid_args_t a;
   srv6_sid_key_t *key;
   int rv;
@@ -441,6 +559,10 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   if (r->add_local_sid.flavors & ~CRADLE_SRV6_FLAVOR_PSP)
     return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
 		    "the flavors USP and USD, which VPP does not do");
+
+  /* the argument of the other behaviours is not looked at */
+  if (behavior == CRADLE_SRV6_BH_END_DT2U || behavior == CRADLE_SRV6_BH_END_DT2M)
+    new.arg_bits = r->add_local_sid.arg_bits;
 
   if (srv6_sid_args (vm, &new, &a, e) < 0)
     return -1;
@@ -461,19 +583,37 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   if (a.behavior == tm->dt46_behavior)
     dt46 = srv6_dt46_alloc (new.table_id);
 
+  if (new.has_bd)
+    {
+      u32 bd_index, sw_if_index;
+
+      if (cradle_l2_sid_join (vm, new.table_id, &bd_index, &sw_if_index, e) < 0)
+	return -1;
+
+      dt2 = clib_mem_alloc (sizeof (*dt2));
+      clib_memset (dt2, 0, sizeof (*dt2));
+      dt2->bd_id = new.table_id;
+      dt2->bd_index = bd_index;
+      dt2->sw_if_index = sw_if_index;
+      dt2->arg_bits = new.arg_bits;
+    }
+  mem = dt2 ? (void *) dt2 : (void *) dt46;
+
   /* the SIDs of VPP are in a pool which the workers read */
   vlib_worker_thread_barrier_sync (vm);
   if (sid)
     srv6_sid_remove (sid);
   rv = sr_cli_localsid (0, &new.addr, new.len, (new.flavors &CRADLE_SRV6_FLAVOR_PSP) != 0,
-			a.behavior, a.sw_if_index, 0, &a.nh, a.usid_len, dt46);
+			a.behavior, a.sw_if_index, 0, &a.nh, a.usid_len, mem);
   vlib_worker_thread_barrier_release (vm);
 
   if (rv)
     {
       /* at -6 the behaviour was asked and has freed it */
-      if (dt46 && rv != -6)
-	clib_mem_free (dt46);
+      if (mem && rv != -6)
+	clib_mem_free (mem);
+      if (new.has_bd)
+	cradle_l2_sid_leave (vm, new.table_id);
 
       if (rv == -1)
 	return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
@@ -509,6 +649,78 @@ cradle_srv6_add_local_sid (vlib_main_t *vm, cradle_req_t *r)
       cradle_req_fail (r, e.status, (char *) s);
       vec_free (s);
     }
+}
+
+int
+cradle_srv6_xc_sid_add (vlib_main_t *vm, const ip6_address_t *addr, u32 sw_if_index,
+			u32 port_sw_if_index, int is_vlan, l3_err_t *e)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  ip46_address_t no_nh = {};
+  cradle_srv6_dt2_t *dt2;
+  cradle_sid_t *sid, new = {
+    .addr = *addr,
+    .len = 128,
+    .behavior = is_vlan ? CRADLE_SRV6_BH_END_DX2V : CRADLE_SRV6_BH_END_DX2,
+    .sw_if_index = sw_if_index,
+    .is_xc = 1,
+    .epoch = cradle_l3_main.epoch,
+  };
+  srv6_sid_key_t *key;
+  int rv;
+
+  dt2 = clib_mem_alloc (sizeof (*dt2));
+  clib_memset (dt2, 0, sizeof (*dt2));
+  dt2->bd_id = dt2->bd_index = ~0;
+  dt2->sw_if_index = sw_if_index;
+  dt2->port_sw_if_index = port_sw_if_index;
+
+  vlib_worker_thread_barrier_sync (vm);
+  /* a client which starts again gives its SIDs anew, and this one may have
+     been something else before: it is what the last call said */
+  if ((sid = srv6_sid_find (&new.addr, new.len)))
+    srv6_sid_remove (sid);
+  rv = sr_cli_localsid (0, &new.addr, new.len, 0, tm->dt2_behavior, ~0, 0, &no_nh, 0, dt2);
+  vlib_worker_thread_barrier_release (vm);
+
+  if (rv)
+    {
+      /* at -6 the behaviour was asked and has freed it */
+      if (rv != -6)
+	clib_mem_free (dt2);
+      tm->n_sid_errors++;
+      if (rv == -1)
+	return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+			"VPP has the SID, and not from a client of the plugin");
+      if (rv == -4)
+	return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+			"VPP has a route for the very prefix, which a SID cannot share");
+      return l3_fail (e, CRADLE_STATUS_INTERNAL, "VPP did not take it, error %d", rv);
+    }
+
+  pool_get (tm->sids, sid);
+  *sid = new;
+  key = clib_mem_alloc (sizeof (*key));
+  srv6_sid_key (&new.addr, new.len, key);
+  hash_set_mem (tm->sid_by_key, key, sid - tm->sids);
+  tm->n_sid_adds++;
+  return 0;
+}
+
+void
+cradle_srv6_xc_sid_del (vlib_main_t *vm, const ip6_address_t *addr, u32 sw_if_index)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_sid_t *sid = srv6_sid_find ((ip6_address_t *) addr, 128);
+
+  /* the address may have been given to something else since */
+  if (sid == 0 || !sid->is_xc || sid->sw_if_index != sw_if_index)
+    return;
+
+  vlib_worker_thread_barrier_sync (vm);
+  srv6_sid_remove (sid);
+  vlib_worker_thread_barrier_release (vm);
+  tm->n_sid_dels++;
 }
 
 /* A SID which is not there is not an error, as with a route. */
@@ -726,6 +938,14 @@ cradle_srv6_path_has_segs (const fib_route_path_t *path)
 /* The source is written into a policy when it is made, so the policies
    which are there are made again. */
 void
+cradle_srv6_encap_source (ip6_address_t *addr)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+
+  *addr = tm->has_encap_source ? tm->encap_source : *sr_get_encaps_source ();
+}
+
+void
 cradle_srv6_set_encap_source (vlib_main_t *vm, cradle_req_t *r)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
@@ -740,6 +960,9 @@ cradle_srv6_set_encap_source (vlib_main_t *vm, cradle_req_t *r)
 
   tm->encap_source = *addr;
   tm->has_encap_source = has;
+  /* the packets with a frame of a bridge domain in them */
+  cradle_l2_srv6_source_changed (vm);
+  cradle_xc_srv6_source_changed (vm);
 
   if (tm->n_policies == 0)
     return;
@@ -891,8 +1114,9 @@ cradle_srv6_sweep (vlib_main_t *vm, u16 epoch)
   u32 *stale = 0, *i, n;
   cradle_sid_t *sid;
 
+  /* the SID of a cross-connect goes with it, see cradle_xc_sweep() */
   pool_foreach (sid, tm->sids)
-    if (sid->epoch != epoch)
+    if (sid->epoch != epoch && !sid->is_xc)
       vec_add1 (stale, sid - tm->sids);
 
   vec_foreach (i, stale)
@@ -970,6 +1194,17 @@ cradle_srv6_init (vlib_main_t *vm)
     return clib_error_return (0, "the SRv6 of VPP did not take the End.DT46 behaviour");
 
   tm->dt46_behavior = rv;
+
+  tm->dt2_dpo_type = dpo_register_new_type (&srv6_dt2_dpo_vft, srv6_dt2_nodes);
+  rv = sr_localsid_register_function (
+    vm, (u8 *) "cradle End.DT2", (u8 *) "cradle.dt2",
+    (u8 *) "Endpoint with decapsulation of a frame, of a bridge domain or of a cross-connect",
+    (u8 *) "", 128, &tm->dt2_dpo_type, format_srv6_dt2, unformat_srv6_dt2, srv6_dt2_creation,
+    srv6_dt2_removal);
+  if (rv < 0)
+    return clib_error_return (0, "the SRv6 of VPP did not take the End.DT2 behaviour");
+
+  tm->dt2_behavior = rv;
   return 0;
 }
 

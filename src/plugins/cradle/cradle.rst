@@ -9,20 +9,22 @@ programs VPP without a daemon in between. The service is defined by
 ``proto/cradle.proto``.
 
 What the plugin executes is the routed part of the contract and the bridged
-part of a PE which is the only one of its site:
+part:
 
 * ports as routed interfaces in a VRF, nexthops and their groups, IPv4 and
   IPv6 routes, MPLS labels, those a nexthop puts on a packet and those a
   packet comes with, the local SIDs of SRv6 and the segments a nexthop puts
   on a packet, neighbours, and the dump of what it was given;
-* ports as interfaces of a bridge domain, and EVPN over VXLAN and over MPLS:
-  the addresses behind another PE, where the flooded frames go, what VPP
-  learned (``WatchFdb``), routing into an L3 VNI (symmetric IRB), and the
-  cross-connects of VPWS.
+* ports as interfaces of a bridge domain, and EVPN over VXLAN, over MPLS
+  and over SRv6: the addresses behind another PE, where the flooded frames
+  go, what VPP learned (``WatchFdb``), routing into an L3 VNI (symmetric
+  IRB), and the cross-connects of VPWS;
+* what a bridge domain of VPP does not do by itself: Ethernet segments,
+  which is EVPN with more than one PE at a site, and E-Tree, over each of
+  the three.
 
-A call for anything else answers ``UNIMPLEMENTED``: Ethernet segments, which
-is EVPN with more than one PE at a site, E-Tree, EVPN over SRv6, and the
-parts of the contract which are not those of a router.
+A call for anything else answers ``UNIMPLEMENTED``: the parts of the
+contract which are not those of a router.
 
 The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
 
@@ -180,12 +182,14 @@ What the calls do
      - A local SID of VPP with the behaviour of VPP which does the same,
        see `SRv6`_. One which is there and is set as something else is made
        anew. ``UNIMPLEMENTED`` for a behaviour or a flavor VPP does not
-       have.
+       have. The SID of a bridge domain is a behaviour of the plugin, see
+       `EVPN over SRv6`_.
    * - ``DelLocalSid``
      - The SID is removed. One which is not there is not an error.
    * - ``SetSrv6EncapSource``
-     - The address which packets that are given segments are sent from.
-       The nexthops with segments which are there are made again with it.
+     - The address which packets that are given segments are sent from,
+       and the frames which are sent to a SID. The nexthops with segments
+       which are there are made again with it.
    * - ``SetNeighbor4``, ``SetNeighbor6``
      - A neighbour of the interface, as linux-nl would have learnt it.
    * - ``SetPort``
@@ -206,9 +210,11 @@ What the calls do
      - Keeps the bridge domain ``vlan`` while it names a port. The ports of
        a bridge domain are those ``SetPort`` put there.
    * - ``AddFdbRemote``, ``DelFdbRemote``
-     - An address of a bridge domain is behind another VTEP, or behind
-       another PE under its label; or is there no more. See `EVPN over
-       VXLAN`_ and `EVPN over MPLS`_.
+     - An address of a bridge domain is behind another VTEP, behind
+       another PE under its label, behind a SID or behind an Ethernet
+       segment; or is there no more. See `EVPN over VXLAN`_, `EVPN over
+       MPLS`_, `EVPN over SRv6`_ and `Ethernet segments`_. With
+       ``etree_leaf`` it is the address of a leaf there, see `E-Tree`_.
    * - ``AddFdbLocal``
      - An address of a bridge domain is at a port of it, without having
        been learned there. ``DelFdbRemote`` removes it.
@@ -221,14 +227,37 @@ What the calls do
    * - ``SetVtepSource``
      - The address VXLAN packets are sent from, one for each family.
    * - ``AddReplSlot``, ``DelReplSlot``
-     - Another VTEP or PE the flooded frames of a bridge domain go to, or
-       go to no more.
+     - Another VTEP, PE or SID the flooded frames of a bridge domain go to,
+       or go to no more. With ``esi`` and ``esi_label`` the slot is for
+       the frames of one Ethernet segment, and with ``etree_leaf_label``
+       or ``etree_leaf_sid`` for those of the leaves of an E-Tree.
    * - ``WatchFdb``
      - A stream of what VPP learns and forgets at the ports, which begins
        with what it has learned by now.
    * - ``AddXconnect``, ``DelXconnect``
      - A port, or one VLAN of it, is a wire to one other PE, see
        `Cross-connects`_.
+   * - ``SetEthernetSegment``, ``DelEthernetSegment``
+     - Which ports of this router are of an Ethernet segment, and the label
+       other routers name it by, see `Ethernet segments`_.
+   * - ``SetEsRole``
+     - Whether this router is the designated forwarder of a segment in a
+       bridge domain, and whether the redundancy is single-active.
+   * - ``SetEsPeers``
+     - The addresses of the other routers of a segment.
+   * - ``SetEsNhg``
+     - The routers of a segment in a bridge domain, as where a frame to an
+       address behind the segment is sent. No members removes them.
+   * - ``SetEtreeRole``
+     - A port is a leaf of an E-Tree, or a root again, see `E-Tree`_.
+   * - ``SetEtreeLeafLabel``, ``SetEtreeLeafArg``
+     - The label, or the argument of a SID, by which other routers say
+       that a leaf sent a frame. 0 for none.
+   * - ``SetEtreeRemote``
+     - A VTEP has leaves alone in a bridge domain.
+   * - ``SetEtreeRootOnly``
+     - A router gets nothing a leaf sent by the slot to its address and
+       label, or to its SID.
    * - ``GetFibSummary``
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
@@ -398,10 +427,15 @@ A local SID of the contract is a local SID of VPP:
    * - End.DX4, End.DX6
      - ``end.dx4`` and ``end.dx6``, to the gateway and the interface of the
        nexthop ``nexthop_id``.
+   * - End.DT2U, End.DT2M
+     - A behaviour of the plugin, with the bridge domain ``vrf_table_id``,
+       see `EVPN over SRv6`_.
+   * - End.DX2, End.DX2V
+     - ``INVALID_ARGUMENT``: the SID of a cross-connect is made with it,
+       by ``AddXconnect``, see `Cross-connects`_.
    * - anything else
-     - ``UNIMPLEMENTED``: a uN with a table of its own, End.B6.Encaps, the
-       bridged ones (End.DT2U, End.DT2M, End.DX2, End.DX2V), End.M,
-       End.Replace, End.X.Replace and End.Replicate.
+     - ``UNIMPLEMENTED``: a uN with a table of its own, End.B6.Encaps,
+       End.M, End.Replace, End.X.Replace and End.Replicate.
 
 The table of a SID is made if it is not there, and stays while the SID
 does. Of the flavors, PSP is handed to VPP. USP and USD answer
@@ -498,10 +532,12 @@ address which is learned by now and goes on with what changes; nothing
 marks where the one ends and the other begins. A client which does not read
 65536 events in time is answered ``ABORTED`` and watches again.
 
-What is not at a port is at a remote: another VTEP, or another PE with its
-label. The plugin makes one tunnel of VPP for each remote of each bridge
-domain, with the first address or slot which names it, and deletes it with
-the last. The tunnel is an interface of the bridge domain like a port, but:
+What is not at a port is at a remote: another VTEP, another PE with its
+label, or a SID. The plugin makes one tunnel of VPP for each remote of each
+bridge domain, with the first address or slot which names it, and deletes
+it with the last. For a SID it is an interface of the plugin, see `EVPN
+over SRv6`_. The tunnel is an interface of the bridge domain like a port,
+but:
 
 * it is in split horizon group 1: a frame from one remote is not sent to
   another;
@@ -511,9 +547,8 @@ the last. The tunnel is an interface of the bridge domain like a port, but:
   comes to know that a host moved;
 * it gets the flooded frames while ``AddReplSlot`` names it, and only then.
 
-``AddFdbLocal`` is such an entry at a port. A call which names an Ethernet
-segment (``esi``), a leaf of an E-Tree or a nexthop to reach the remote by
-answers ``UNIMPLEMENTED``, as does a remote which is a SID.
+``AddFdbLocal`` is such an entry at a port. A call which names a nexthop
+to reach the remote by answers ``UNIMPLEMENTED``.
 
 The Linux bridge a port is in forwards nothing: no frame of the port gets
 to Linux. zebra-rs reads from it which bridge domain the port is in.
@@ -557,6 +592,182 @@ label.
 ``DelReplSlot`` without a label removes the slots of that PE under every
 label, as zebra-rs withdraws them.
 
+A frame may come with a second label beneath that of the bridge domain,
+which says more of where it is from: the Ethernet segment it came in at on
+the router which sent it, or that a leaf of an E-Tree sent it. The entry of
+the MPLS FIB for the label of the bridge domain with another one beneath
+it leads to a node of the plugin, ``cradle-mpls-pop-l2``, and the frame comes
+in at an interface the bridge domain has for that second label. A second
+label nothing was said of says nothing.
+
+EVPN over SRv6
+--------------
+
+A router is reached at the SID it advertised for the bridge domain: End.DT2U
+for the frames to an address, End.DT2M for the flooded ones (RFC 9252).
+VPP has no interface which puts a frame of a bridge domain in an IPv6
+packet, and neither behaviour. Both are the plugin's:
+
+* A remote which is a SID is a relay, see `Relays`_, which puts an IPv6
+  header in front of the frame: to the SID, from the address of
+  ``SetSrv6EncapSource`` or else the one VPP has (``set sr encaps
+  source``), with protocol 143 and a flow label from the addresses of the
+  frame. The packet is then looked up in the default table as any IPv6
+  packet is. There is no routing header, and nothing is done about a frame
+  which no longer fits the links on the way.
+* ``AddLocalSid`` with End.DT2U or End.DT2M and a bridge domain as its
+  ``vrf_table_id`` makes a local SID of VPP with a behaviour the plugin
+  registered, as for End.DT46. VPP lists it as ``cradle.dt2``; an operator
+  cannot make one. Its node ``cradle-srv6-end-dt2`` takes the IPv6 header
+  off, with a routing header whose segments are used up if there is one,
+  and gives the frame to the bridge domain. Anything else in the packet
+  is counted as bad traffic of the SID and dropped. The two behaviours are
+  one here: the bridge domain floods a frame or sends it to its address by
+  what it knows.
+
+What comes to the SIDs of a bridge domain comes in at one interface, a
+relay which sends nothing, in the group of the tunnels: it is there while
+the bridge domain has a SID, and the bridge domain while it has one. The
+packet says where the frame is from: its source address is that of the
+router which sent it, and the argument of the SID may say that a leaf sent
+it, see `E-Tree`_. The node writes that into the buffer of each frame,
+where the rules of the relays read it.
+
+A SID with ``arg_bits`` is set as a prefix, the locator and the function,
+and the argument is what follows in the address of a packet.
+
+A router which starts again takes other SIDs of its locator than before.
+The SIDs of the client before it stay until the resync ends, see
+`Clients`_, and nothing is sent to them.
+
+Relays
+------
+
+A bridge domain of VPP floods a frame to every interface of its flood list
+but the one it came in at and those of its split horizon group, and nothing
+at an interface tells a flooded frame from one to an address. EVPN has
+rules for the flooded frames alone, and rules which look at where a frame
+is from. So the plugin has an interface of its own, the relay,
+``cradle-relayN``. A relay is in a bridge domain in the place of an
+interface:
+
+* in the flood list, where the interface it stands for is taken out of
+  the list and stays in the bridge domain; or
+* in the L2 FIB, as what an address is behind.
+
+What a relay is sent it drops, or sends on to another interface of the
+bridge domain, to one of several by the flow, or to a SID, by its rules and
+by where the frame is from. Where a frame is from is what the interface it
+came in at says, its origin: a port, a port of a segment, a leaf port,
+another router, and which one. ``show cradle relays`` lists both:
+
+.. code-block:: console
+
+   vpp# show cradle relays
+   relays: 7, 8 added, 1 deleted
+     cradle-relay0: to nothing, drops everything
+     cradle-relay1: to tap1, not-core not-segment 0 not-peer 0
+     cradle-relay2: to SID fcbb:bbbb:1:40::
+     cradle-relay3: to SID fcbb:bbbb:1:41::
+     cradle-relay4: to SID fcbb:bbbb:2:40::
+     cradle-relay5: to SID fcbb:bbbb:2:41::
+     cradle-relay6: to one of cradle-relay5
+   origins: 2
+     tap1: port segment 0
+     cradle-relay0: core, as each frame says
+
+The rules: ``not-core`` drops what another router sent over,
+``not-segment`` and ``only-segment`` look at the segment a frame is from,
+``not-peer`` at the router which sent it over, ``only-leaf`` and
+``not-leaf`` at whether a leaf sent it. A relay may send on to another
+relay. What a relay dropped is counted by the rule, in ``show errors``.
+
+Ethernet segments
+-----------------
+
+A segment is a device which is attached to several routers (RFC 7432, RFC
+8365). zebra-rs elects the designated forwarder and knows the other
+routers; the plugin is told what follows for the frames.
+
+The port of a segment (``SetEthernetSegment``) stays an interface of its
+bridge domain: VPP learns at it and sends to it what is for an address
+behind it. It is taken out of the flood list, and a relay which sends on to
+it is put in. Of the flooded frames the relay sends on:
+
+* nothing which is from the segment itself: from another port of it, or
+  from another router which named the segment with the frame;
+* nothing which another router of the segment sent over
+  (``SetEsPeers``): that router gave the frame to the segment, or got it
+  from there. Over VXLAN that is told by the tunnel the frame came in at,
+  over SRv6 by the source address of the packet;
+* where this router is not the designated forwarder (``SetEsRole``):
+  nothing which any router sent over.
+
+Over MPLS a router names the segment a frame is from with a label beneath
+that of the bridge domain, the one ``SetEthernetSegment`` gave with
+``esi_label``. ``AddReplSlot`` with ``esi`` and ``esi_label`` is the slot
+for the frames of one segment of this router to another router of it, with
+that router's label for the segment; the other slots to that router then
+get the frames of every other origin.
+
+What a port of this router sent goes on to a port of a segment whose
+designated forwarder is another router if the routers cannot name the
+segment of a frame, which is so over VXLAN and over SRv6: the designated
+forwarder drops what this router sends over, as it cannot tell it from
+what the segment sent, so this router is the only one which can give it to
+the segment. With a label for the segment nothing goes on, and the
+designated forwarder gives the frame to the segment.
+
+With single-active redundancy the port of a router which is not the
+designated forwarder passes nothing either way: it is blocked as a port
+which the spanning tree blocks is.
+
+An address behind a segment (``AddFdbRemote`` with ``esi``) is behind each
+router of it (``SetEsNhg``): it is in the L2 FIB at a relay which has the
+tunnels of those routers as its members, and a flow takes one of them.
+With single-active redundancy the first router gets everything. A router
+which goes is taken out in one step, for all the addresses. While none has
+a tunnel the addresses are not in the L2 FIB, and what is for them is
+flooded.
+
+While a frame to an address which is not yet known is flooded, the device
+may get it from two routers for a moment, as with any EVPN.
+
+E-Tree
+------
+
+The ports of a bridge domain are roots or leaves, and what a leaf sent
+reaches no leaf (RFC 8317). A port is a root unless ``SetEtreeRole`` says
+it is a leaf. A frame is from a leaf if it came in:
+
+* at a leaf port of this router;
+* under the label of ``SetEtreeLeafLabel``, beneath the label of the
+  bridge domain (MPLS);
+* to a SID of this router with the value of ``SetEtreeLeafArg`` as its
+  argument (SRv6);
+* at the tunnel of a VTEP which has leaves alone in the bridge domain,
+  which ``SetEtreeRemote`` says (VXLAN, where a frame has nothing which
+  says more).
+
+Such a frame does not go:
+
+* out of a leaf port: an output feature of the bridge domain,
+  ``cradle-etree-out``, is on each leaf port and drops it, whichever way
+  the frame came there;
+* to an address of a leaf of another router (``AddFdbRemote`` with
+  ``etree_leaf``): the address is in the L2 FIB at a relay which stands
+  before what it is behind and sends on what no leaf sent;
+* flooded to a router as what a root sent. The frames of the leaves go by
+  a slot of their own, ``AddReplSlot`` with ``etree_leaf_label`` or
+  ``etree_leaf_sid``, with the label or the SID the other router gave for
+  its leaves, and the other slots to that router get the rest. To a VTEP
+  with leaves alone, and to a router ``SetEtreeRootOnly`` names, they do
+  not go at all.
+
+Over VXLAN a router with leaves and roots cannot say which of the two sent
+a flooded frame, so what a leaf there sent reaches the leaves here. That is
+the scheme of zebra-rs for VXLAN, and no defect of the engine.
+
 Symmetric IRB
 -------------
 
@@ -598,18 +809,26 @@ looked at or learned:
   under ``local_label`` is given to that tunnel as if it had come in there.
   The label is the cross-connect's from then on, whatever ``AddIlm`` said
   of it before, and ``AddIlm`` takes it back likewise: zebra-rs gives out
-  its labels anew when it starts again.
+  its labels anew when it starts again;
+* to a SID, ``remote_sid``, a relay which is of no bridge domain and puts
+  each frame in an IPv6 packet to the SID, see `EVPN over SRv6`_. What
+  comes back comes to ``local_sid``, End.DX2 or with a VLAN End.DX2V: a
+  local SID of the plugin's behaviour ``cradle.dt2``, which gives the
+  frame to that relay as if it had come in there. The SID is made and goes
+  with the cross-connect. It is the cross-connect's as a label is: a SID
+  which ``AddLocalSid`` set with the address before is replaced, and
+  ``AddLocalSid`` takes the address back likewise.
 
 With ``vid`` the wire is one VLAN of the port. VPP has a sub-interface for
 that, which the plugin makes, or uses if it is there, and deletes with the
 cross-connect. The tag stays on the frame both ways. Each such service has
-a VNI or a label of its own, so ``dx2v_table`` is not needed and not read.
+a VNI, a label or a SID of its own, so ``dx2v_table`` is not needed and not
+read.
 linux-cp is kept from making a device of Linux for that sub-interface, as
 it otherwise does with ``lcp-auto-subint``.
 
 A port all of which is cross-connected cannot be in a bridge domain as
-well. A cross-connect goes with the interface of its port. One to a SID, or
-with a ``local_sid``, answers ``UNIMPLEMENTED``.
+well. A cross-connect goes with the interface of its port.
 
 Clients
 -------
@@ -791,17 +1010,32 @@ Showing the state
      PE 192.168.1.3 label 24000: mpls-tunnel0, 1 addresses, a slot, flooded to
    L3 VNI 5000: loop1, bridge domain 16777215 of VPP, table 1, this router 02:00:00:00:01:ff
      VTEP 192.168.1.2: vxlan_tunnel1, the router 02:00:00:00:02:ff, 1 nexthops
+   bridge domain 300: index 3 of VPP, VNI 300, 1 ports, 1 named, 4 remotes, 1 addresses set, 2 SIDs at cradle-relay0
+     SID fcbb:bbbb:1:40::: cradle-relay2, 0 addresses, a slot, flooded to
+     SID fcbb:bbbb:1:41::: cradle-relay3, 1 addresses
+     SID fcbb:bbbb:3:40::: cradle-relay4, 0 addresses, a slot, flooded to
+     SID fcbb:bbbb:3:41::: cradle-relay5, 0 addresses, of 1 groups
+   segment 00:00:00:00:00:00:00:00:00:01: index 0, ports e3 (cradle-relay1), peers 2001:db8::3 (0)
+     bridge domain 300: not the designated forwarder
+   bridge domain 300, the routers of segment 00:00:00:00:00:00:00:00:00:01: SID fcbb:bbbb:3:41::, cradle-relay6, 1 with a tunnel, 0 addresses
+   leaf port e4
+   argument of the leaves 1
    cross-connect e2: to VTEP 192.168.1.2 VNI 100, vxlan_tunnel2, back under VNI 5001 at vxlan_tunnel3
    cross-connect e2 VLAN 30: to PE 192.168.1.3 label 24001, mpls-tunnel1, back under label 24002
+   cross-connect e5: to SID fcbb:bbbb:2:42::, cradle-relay7, back to SID fcbb:bbbb:1:42::
 
    vpp# show cradle fdb
    bridge domain 100: 00:00:5e:00:53:01 learned at tap1
    bridge domain 100: 00:00:5e:00:53:02 at VTEP 192.168.1.2
    bridge domain 200: 00:00:5e:00:53:03 at PE 192.168.1.3 label 24000
+   bridge domain 300: 00:00:5e:00:53:04 at SID fcbb:bbbb:1:41::, of a leaf
+   bridge domain 300: 00:00:5e:00:53:05 at segment 00:00:00:00:00:00:00:00:00:01
 
 A call is ``failed`` when the main thread refused it, ``invalid`` when an
 argument could not be read, which is answered without the main thread, and
-``refused`` when VPP was stopping. The routes themselves are in ``show ip
+``refused`` when VPP was stopping. A call which failed is in the log of VPP
+with its status and what was wrong, ``show log``, as the client is told.
+The routes themselves are in ``show ip
 fib`` and ``show ip6 fib``, and the labels in ``show mpls fib``, under the
 source ``cradle``. The ``routes`` of a nexthop count the labels which use it
 as well. The line about MPLS is there once there was a label, and the one
@@ -811,9 +1045,11 @@ policies``.
 
 The lines about bridging and about cross-connects are there once there was
 something of either. The tunnels are all the plugin made: those of the
-bridge domains, of the L3 VNIs and of the cross-connects. What VPP has of
-them is in ``show bridge-domain``, ``show l2fib``, ``show vxlan tunnel``,
-``show mpls tunnel`` and ``show mode``. What ``show cradle fdb`` lists as
+bridge domains, among them the relays to the SIDs, of the L3 VNIs and of
+the cross-connects to a VTEP or to a PE. What VPP has of them is in ``show
+bridge-domain``, ``show l2fib``, ``show vxlan tunnel``, ``show mpls
+tunnel`` and ``show mode``. The relays and where the frames of each
+interface are from are in ``show cradle relays``, see `Relays`_. What ``show cradle fdb`` lists as
 learned is what the plugin found when it last looked, which it does while
 a client watches.
 
@@ -866,6 +1102,18 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock nexthop 7 vtep 192.168.1.2 vni 5000 rmac 02:00:00:00:02:ff
    $ cradle_test_client /run/vpp/cradle.sock xc add e2 vtep 192.168.1.2 vni 100 local 5001
    $ cradle_test_client /run/vpp/cradle.sock xc add e2 pe 192.168.1.3 label 24001 local 24002 vid 30
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:1:41:: End.DT2U table 300
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:1:40::/64 End.DT2M table 300 arg 16
+   $ cradle_test_client /run/vpp/cradle.sock fdb add 00:00:5e:00:53:04 300 sid fcbb:bbbb:2:41:: leaf
+   $ cradle_test_client /run/vpp/cradle.sock slot add 300 sid fcbb:bbbb:2:40::
+   $ cradle_test_client /run/vpp/cradle.sock slot add 300 sid fcbb:bbbb:2:40:: leaf-sid fcbb:bbbb:2:40:1::
+   $ cradle_test_client /run/vpp/cradle.sock xc add e5 sid fcbb:bbbb:2:42:: local fcbb:bbbb:1:42::
+   $ cradle_test_client /run/vpp/cradle.sock es set 00:00:00:00:00:00:00:00:00:01 e3
+   $ cradle_test_client /run/vpp/cradle.sock es role 00:00:00:00:00:00:00:00:00:01 300 non-df
+   $ cradle_test_client /run/vpp/cradle.sock es peers 00:00:00:00:00:00:00:00:00:01 2001:db8::3
+   $ cradle_test_client /run/vpp/cradle.sock es nhg 00:00:00:00:00:00:00:00:00:01 300 sid fcbb:bbbb:3:41::
+   $ cradle_test_client /run/vpp/cradle.sock etree role e4 leaf
+   $ cradle_test_client /run/vpp/cradle.sock etree leaf-arg 1
    $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
    $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
    $ cradle_test_client /run/vpp/cradle.sock capabilities
@@ -883,9 +1131,10 @@ commands.
 ``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
 the server, routes, groups, tables, the labels of a nexthop and each kind
 of incoming label, the local SIDs, the nexthops with segments, the bridge
-domains with their remotes over VXLAN and over MPLS, the L3 VNIs, the
-refusals, the capabilities, resyncs and a new client which knows of none.
-There is no linux-cp in it, so its nexthops are gateways without an
+domains with their remotes over VXLAN, over MPLS and over SRv6, the
+Ethernet segments and their routers, the leaves of an E-Tree, the L3 VNIs,
+the refusals, the capabilities, resyncs and a new client which knows of
+none. There is no linux-cp in it, so its nexthops are gateways without an
 interface, it has no SID to a neighbour, no port and so no cross-connect,
 and no packet goes through it. Ports, interfaces and forwarding are tested
 with zebra-rs as the client, by features of its BDD suite:
@@ -902,7 +1151,17 @@ with zebra-rs as the client, by features of its BDD suite:
   neighbour under one label and the PE behind it under two;
 * ``vpp_vpws_vxlan`` and ``vpp_vpws_mpls``: a port and one VLAN of it as two
   wires between two PEs, over VXLAN with a VNI which differs between the
-  ends, and over MPLS through a router which is no PE.
+  ends, and over MPLS through a router which is no PE;
+* ``vpp_evpn_srv6`` and ``vpp_vpws_srv6``: the same bridging and the same
+  two wires between two PEs over SRv6;
+* ``vpp_evpn_mh_vxlan``, ``vpp_evpn_mh_mpls`` and ``vpp_evpn_mh_srv6``: a
+  device attached to two of three PEs: what it sends does not come back to
+  it, it gets one copy of what is flooded, a flow to it takes one of the
+  two PEs, and the other PE takes over when the designated forwarder goes;
+  over VXLAN also single-active redundancy;
+* ``vpp_evpn_etree_vxlan``, ``vpp_evpn_etree_mpls`` and
+  ``vpp_evpn_etree_srv6``: leaves and roots on two PEs, with what a leaf
+  sent kept from the leaves of both.
 
 The EVPN and VPWS features also kill zebra-rs and start it again, and check
 that VPP kept its tunnels through the resync.

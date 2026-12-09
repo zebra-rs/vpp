@@ -13,6 +13,7 @@
  * the cores of the workers.
  */
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -238,6 +239,27 @@ public:
   std::vector<cradle_route_t> routes;
 };
 
+class EsCall final : public Call
+{
+public:
+  using Call::Call;
+  std::vector<std::array<char, CRADLE_IFNAME_LEN> > ports;
+};
+
+class EsPeersCall final : public Call
+{
+public:
+  using Call::Call;
+  std::vector<cradle_ip_t> vteps;
+};
+
+class EsNhgCall final : public Call
+{
+public:
+  using Call::Call;
+  std::vector<cradle_l2_remote_addr_t> members;
+};
+
 /* Dump. The main thread fills in one part of the table at a time; the part
    is written entry by entry by the threads of grpc++, and then the request
    goes back to the main thread for the next one. So a table of any size
@@ -355,6 +377,16 @@ public:
   Unary *DelReplSlot (Ctx *, const cradle::v1::ReplSlot *, Empty *) override;
   Unary *AddXconnect (Ctx *, const cradle::v1::Xconnect *, Empty *) override;
   Unary *DelXconnect (Ctx *, const cradle::v1::XconnectDel *, Empty *) override;
+  Unary *SetEthernetSegment (Ctx *, const cradle::v1::EthernetSegment *, Empty *) override;
+  Unary *DelEthernetSegment (Ctx *, const cradle::v1::EthernetSegmentDel *, Empty *) override;
+  Unary *SetEsRole (Ctx *, const cradle::v1::EsRole *, Empty *) override;
+  Unary *SetEsPeers (Ctx *, const cradle::v1::EsPeers *, Empty *) override;
+  Unary *SetEsNhg (Ctx *, const cradle::v1::EsNhg *, Empty *) override;
+  Unary *SetEtreeRole (Ctx *, const cradle::v1::EtreeRole *, Empty *) override;
+  Unary *SetEtreeLeafLabel (Ctx *, const cradle::v1::EtreeLeafLabel *, Empty *) override;
+  Unary *SetEtreeLeafArg (Ctx *, const cradle::v1::EtreeLeafArg *, Empty *) override;
+  Unary *SetEtreeRemote (Ctx *, const cradle::v1::EtreeRemote *, Empty *) override;
+  Unary *SetEtreeRootOnly (Ctx *, const cradle::v1::EtreeRootOnly *, Empty *) override;
   grpc::ServerWriteReactor<cradle::v1::FdbEvent> *
   WatchFdb (Ctx *, const cradle::v1::WatchFdbRequest *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
@@ -637,6 +669,29 @@ ParseRemote (const std::string &sid, const std::string &vtep, const std::string 
     }
 
   return true;
+}
+
+/* The identifier of an Ethernet segment: ten bytes, in hexadecimal, with
+   colons between them. */
+bool
+ParseEsi (const std::string &s, uint8_t *esi)
+{
+  unsigned b[CRADLE_ESI_LEN];
+  char rest;
+
+  if (sscanf (s.c_str (), "%2x:%2x:%2x:%2x:%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3],
+	      &b[4], &b[5], &b[6], &b[7], &b[8], &b[9], &rest) != CRADLE_ESI_LEN)
+    return false;
+
+  for (int i = 0; i < CRADLE_ESI_LEN; i++)
+    esi[i] = b[i];
+  return true;
+}
+
+std::string
+BadEsi (const std::string &esi)
+{
+  return "ESI '" + esi + "' is not the identifier of an Ethernet segment";
 }
 
 /* false if the name is longer than a name of Linux can be */
@@ -1105,16 +1160,23 @@ Service::AddFdbRemote (Ctx *ctx, const cradle::v1::FdbRemote *request, Empty *)
 
   if (!ParseMac (request->mac (), c->req.add_fdb_remote.mac))
     return Reject (ctx, "MAC '" + request->mac () + "' is not an Ethernet address");
-  if (!ParseRemote (request->remote_sid (), request->remote_vtep (), request->remote_pe (),
-		    request->remote_label (), ra, &error))
+
+  /* Behind a segment, an address is behind the routers which SetEsNhg names
+     for it, and the remote of the call says nothing. */
+  if (!request->esi ().empty ())
+    {
+      memset (ra, 0, sizeof (*ra));
+      ra->kind = CRADLE_L2_REMOTE_ES;
+      if (!ParseEsi (request->esi (), ra->esi))
+	return Reject (ctx, BadEsi (request->esi ()));
+    }
+  else if (!ParseRemote (request->remote_sid (), request->remote_vtep (), request->remote_pe (),
+			 request->remote_label (), ra, &error))
     return Reject (ctx, error);
 
   c->req.add_fdb_remote.bd = request->bd ();
-  if (!request->esi ().empty ())
-    ra->asks |= CRADLE_L2_ASKS_ESI;
-  if (request->etree_leaf ())
-    ra->asks |= CRADLE_L2_ASKS_ETREE;
-  if (request->nexthop_id ())
+  ra->is_leaf = request->etree_leaf ();
+  if (request->nexthop_id () && ra->kind != CRADLE_L2_REMOTE_ES)
     ra->asks |= CRADLE_L2_ASKS_NEXTHOP;
 
   server_->Submit (c.get ());
@@ -1200,10 +1262,37 @@ Service::ReplSlot (Ctx *ctx, const cradle::v1::ReplSlot *request, cradle_op_t op
     return Reject (ctx, error);
 
   c->req.repl_slot.bd = request->bd ();
-  if (!request->esi ().empty () || request->esi_label ())
-    ra->asks |= CRADLE_L2_ASKS_ESI;
-  if (request->etree_leaf_label () || !request->etree_leaf_sid ().empty ())
-    ra->asks |= CRADLE_L2_ASKS_ETREE;
+  if (!request->esi ().empty ())
+    {
+      if (!ParseEsi (request->esi (), ra->esi))
+	return Reject (ctx, BadEsi (request->esi ()));
+      ra->has_esi = 1;
+      ra->label2 = request->esi_label ();
+    }
+  else if (request->esi_label ())
+    return Reject (ctx, "esi_label is the label of a segment, and esi names none");
+  if (request->etree_leaf_label ())
+    {
+      /* the label of the leaves is in the place of the one of a segment */
+      if (ra->has_esi)
+	return Reject (ctx, "a slot is for a segment or for the leaves, not for both");
+      ra->has_leaf = 1;
+      ra->label2 = request->etree_leaf_label ();
+    }
+  if (!request->etree_leaf_sid ().empty ())
+    {
+      /* A slot is deleted with any word here: the leaves have one to a
+	 SID. */
+      bool is_sid = ParseAnyAddr (request->etree_leaf_sid (), &ra->leaf_sid);
+
+      if (ra->has_esi || ra->has_leaf)
+	return Reject (ctx, "a slot is for a segment or for the leaves, and for those by one way");
+      if (ra->kind != CRADLE_L2_REMOTE_SID)
+	return Reject (ctx, "etree_leaf_sid is of a slot to a SID");
+      if (op == CRADLE_OP_ADD_REPL_SLOT && (!is_sid || !ra->leaf_sid.is_ip6))
+	return Reject (ctx, "etree_leaf_sid '" + request->etree_leaf_sid () + "' is not a SID");
+      ra->has_leaf = 1;
+    }
 
   server_->Submit (c.get ());
   return c.release ();
@@ -1244,7 +1333,16 @@ Service::AddXconnect (Ctx *ctx, const cradle::v1::Xconnect *request, Empty *)
   c->req.add_xconnect.local_vni = request->local_vni ();
   c->req.add_xconnect.local_label = request->local_label ();
   c->req.add_xconnect.vid = request->vid ();
-  c->req.add_xconnect.has_local_sid = !request->local_sid ().empty ();
+  if (!request->local_sid ().empty ())
+    {
+      cradle_ip_t *sid = &c->req.add_xconnect.local_sid;
+
+      if (c->req.add_xconnect.remote.kind != CRADLE_L2_REMOTE_SID)
+	return Reject (ctx, "local_sid is of a cross-connect to a SID");
+      if (!ParseAnyAddr (request->local_sid (), sid) || !sid->is_ip6)
+	return Reject (ctx, "local_sid '" + request->local_sid () + "' is not a SID");
+      c->req.add_xconnect.has_local_sid = 1;
+    }
 
   server_->Submit (c.get ());
   return c.release ();
@@ -1261,6 +1359,172 @@ Service::DelXconnect (Ctx *ctx, const cradle::v1::XconnectDel *request, Empty *)
 
   c->req.del_xconnect.port_index = request->port_index ();
   c->req.del_xconnect.vid = request->vid ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEthernetSegment (Ctx *ctx, const cradle::v1::EthernetSegment *request, Empty *)
+{
+  std::unique_ptr<EsCall> c (new EsCall (server_, ctx, CRADLE_OP_SET_ES));
+
+  if (!ParseEsi (request->esi (), c->req.set_es.esi))
+    return Reject (ctx, BadEsi (request->esi ()));
+  if (request->esi_label () > CRADLE_LABEL_MAX)
+    return Reject (ctx, "esi_label " + std::to_string (request->esi_label ()) +
+			  " is not a label of 20 bits");
+
+  c->ports.resize (request->ports_size ());
+  for (int i = 0; i < request->ports_size (); i++)
+    if (request->ports (i).empty () || !CopyName (request->ports (i), c->ports[i].data ()))
+      return Reject (ctx, "port '" + request->ports (i) + "': not the name of an interface");
+
+  c->req.set_es.esi_label = request->esi_label ();
+  c->req.set_es.ports = reinterpret_cast<const char (*)[CRADLE_IFNAME_LEN]> (c->ports.data ());
+  c->req.set_es.n_ports = c->ports.size ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelEthernetSegment (Ctx *ctx, const cradle::v1::EthernetSegmentDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_ES));
+
+  if (!ParseEsi (request->esi (), c->req.del_es.esi))
+    return Reject (ctx, BadEsi (request->esi ()));
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEsRole (Ctx *ctx, const cradle::v1::EsRole *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_ES_ROLE));
+
+  if (!ParseEsi (request->esi (), c->req.set_es_role.esi))
+    return Reject (ctx, BadEsi (request->esi ()));
+
+  c->req.set_es_role.bd = request->bd ();
+  c->req.set_es_role.is_df = request->df ();
+  c->req.set_es_role.is_single_active = request->single_active ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEsPeers (Ctx *ctx, const cradle::v1::EsPeers *request, Empty *)
+{
+  std::unique_ptr<EsPeersCall> c (new EsPeersCall (server_, ctx, CRADLE_OP_SET_ES_PEERS));
+
+  if (!ParseEsi (request->esi (), c->req.set_es_peers.esi))
+    return Reject (ctx, BadEsi (request->esi ()));
+
+  c->vteps.resize (request->vteps_size ());
+  for (int i = 0; i < request->vteps_size (); i++)
+    if (!ParseAnyAddr (request->vteps (i), &c->vteps[i]))
+      return Reject (ctx, "peer '" + request->vteps (i) + "' is not an address");
+
+  c->req.set_es_peers.vteps = c->vteps.data ();
+  c->req.set_es_peers.n_vteps = c->vteps.size ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEtreeRole (Ctx *ctx, const cradle::v1::EtreeRole *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_ETREE_ROLE));
+
+  if (!CopyName (request->port (), c->req.set_etree_role.port) || request->port ().empty ())
+    return Reject (ctx, "port '" + request->port () + "': not the name of an interface");
+
+  c->req.set_etree_role.is_leaf = request->leaf ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEtreeLeafLabel (Ctx *ctx, const cradle::v1::EtreeLeafLabel *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_SET_ETREE_LEAF_LABEL);
+
+  c->req.set_etree_leaf_label.label = request->label ();
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEtreeLeafArg (Ctx *ctx, const cradle::v1::EtreeLeafArg *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_SET_ETREE_LEAF_ARG);
+
+  c->req.set_etree_leaf_arg.arg = request->arg ();
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEtreeRemote (Ctx *ctx, const cradle::v1::EtreeRemote *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_ETREE_REMOTE));
+
+  if (!ParseAnyAddr (request->remote (), &c->req.set_etree_remote.addr))
+    return Reject (ctx, "remote '" + request->remote () + "' is not an address");
+
+  c->req.set_etree_remote.bd = request->bd ();
+  c->req.set_etree_remote.is_leaf_only = request->leaf_only ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEtreeRootOnly (Ctx *ctx, const cradle::v1::EtreeRootOnly *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_ETREE_ROOT_ONLY));
+
+  if (!ParseAnyAddr (request->remote (), &c->req.set_etree_root_only.addr))
+    return Reject (ctx, "remote '" + request->remote () + "' is not an address");
+
+  c->req.set_etree_root_only.label = request->label ();
+  c->req.set_etree_root_only.is_root_only = request->root_only ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetEsNhg (Ctx *ctx, const cradle::v1::EsNhg *request, Empty *)
+{
+  std::unique_ptr<EsNhgCall> c (new EsNhgCall (server_, ctx, CRADLE_OP_SET_ES_NHG));
+  std::string error;
+
+  if (!ParseEsi (request->esi (), c->req.set_es_nhg.esi))
+    return Reject (ctx, BadEsi (request->esi ()));
+
+  c->members.resize (request->members_size ());
+  for (int i = 0; i < request->members_size (); i++)
+    {
+      const cradle::v1::EsNhgMember &m = request->members (i);
+
+      if (!ParseRemote (m.remote_sid (), m.remote_vtep (), m.remote_pe (), m.remote_label (),
+			&c->members[i], &error))
+	return Reject (ctx, error);
+    }
+
+  c->req.set_es_nhg.bd = request->bd ();
+  c->req.set_es_nhg.is_single_active = request->single_active ();
+  c->req.set_es_nhg.members = c->members.data ();
+  c->req.set_es_nhg.n_members = c->members.size ();
 
   server_->Submit (c.get ());
   return c.release ();

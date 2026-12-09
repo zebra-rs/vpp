@@ -390,9 +390,14 @@ class TestCradle(VppAsfTestCase):
         self.assertNotRegex(self.vapi.cli("show sr localsids"), r"Behavior:\s+DT4")
         self.assertEqual(self.stats()["sids"], mid["sids"])
 
-        # UNIMPLEMENTED: a behaviour VPP does not have, a micro-SID with a
-        # table, a number which is no behaviour, a flavor VPP does not do
-        self.refused(12, "sid", "add", "fcbb:bb01:1:50::", "End.DT2U")
+        # the SID of a bridge domain names one, and the SID of a
+        # cross-connect is made with it: see test_bridge_srv6
+        e = self.refused(3, "sid", "add", "fcbb:bb01:1:50::", "End.DT2U")
+        self.assertIn("0 is not the id of a bridge domain", e)
+        e = self.refused(3, "sid", "add", "fcbb:bb01:1:54::", "End.DX2")
+        self.assertIn("End.DX2 is the SID of a cross-connect, and is set with it", e)
+        # UNIMPLEMENTED: a micro-SID with a table, a number which is no
+        # behaviour, a flavor VPP does not do
         self.refused(12, "sid", "add", "fcbb:bb01:1:53::", "End", "psp", "usd")
         self.refused(
             12, "sid", "add", "fcbb:bb01:2::/48", "uN", "block", "32", "table", "1910"
@@ -417,14 +422,12 @@ class TestCradle(VppAsfTestCase):
         for sid in ("1::/48", "1:40::", "1:41::", "1:42::", "1:43::", "1:44::", "9::"):
             self.ok("sid", "del", f"fcbb:bb01:{sid}")
         self.assertNotIn("fcbb:bb01:", self.vapi.cli("show sr localsids"))
-        self.assertNotIn(
-            "end-dt46", self.vapi.cli("show ip6 fib fcbb:bb01:1:40::/128")
-        )
+        self.assertNotIn("end-dt46", self.vapi.cli("show ip6 fib fcbb:bb01:1:40::/128"))
         after = self.stats()
         self.assertEqual(after["sids"], before["sids"])
         self.assertEqual(after["sid_dels"], before["sid_dels"] + 6)
         self.assertEqual(after["sid_dels_absent"], before["sid_dels_absent"] + 1)
-        self.assertEqual(after["sid_errors"], before["sid_errors"] + 8)
+        self.assertEqual(after["sid_errors"], before["sid_errors"] + 9)
 
     def test_segments(self):
         """a nexthop puts its segments on the packets of a route"""
@@ -588,7 +591,9 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(tunnels.count("vni 100"), 2)
         flooded = self.l2("VTEP 192.0.2.2:")
         other = self.l2("VTEP 192.0.2.3:")
-        self.assertRegex(flooded, r": vxlan_tunnel\d+, 1 addresses, a slot, flooded to$")
+        self.assertRegex(
+            flooded, r": vxlan_tunnel\d+, 1 addresses, a slot, flooded to$"
+        )
         self.assertRegex(other, r": vxlan_tunnel\d+, 1 addresses$")
         flooded = re.search(r"vxlan_tunnel\d+", flooded).group(0)
         other = re.search(r"vxlan_tunnel\d+", other).group(0)
@@ -606,8 +611,12 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(stats["fdb"], before["fdb"] + 2)
 
         dump = self.ok("dump", "l2")
-        self.assertIn("fdb 02:00:00:00:00:02 bd 100 ifindex 0 flags 6 remote 192.0.2.2", dump)
-        self.assertIn("fdb 02:00:00:00:00:03 bd 100 ifindex 0 flags 6 remote 192.0.2.3", dump)
+        self.assertIn(
+            "fdb 02:00:00:00:00:02 bd 100 ifindex 0 flags 6 remote 192.0.2.2", dump
+        )
+        self.assertIn(
+            "fdb 02:00:00:00:00:03 bd 100 ifindex 0 flags 6 remote 192.0.2.3", dump
+        )
         fdb = self.vapi.cli("show cradle fdb")
         self.assertIn("bridge domain 100: 02:00:00:00:00:02 at VTEP 192.0.2.2", fdb)
 
@@ -679,7 +688,9 @@ class TestCradle(VppAsfTestCase):
         rx = re.search(r"loop\d+", line).group(0)
         fib = self.vapi.cli("show mpls fib 22100")
         self.assertIn(f"{rx}-rx-dpo: ethernet", fib)
-        self.assertNotIn("neos", fib)
+        # a second label says more of where a frame is from, and one which
+        # says nothing comes in at the same interface
+        self.assertRegex(fib, rf"cradle-mpls-pop-l2: bridge domain index \d+, at {rx}")
         self.assertIn(f"l2 bridge {rx} bd_id 200 shg 1", self.vapi.cli("show mode"))
         self.assertRegex(
             self.vapi.cli("show bridge-domain 200 detail"), rf"{rx} +\d+ +\d+ +1 +- +-"
@@ -693,9 +704,27 @@ class TestCradle(VppAsfTestCase):
 
         # A PE with its label: a tunnel to its address, by the routes of the
         # default table, under that label. Nothing else is needed for it.
-        self.ok("fdb", "add", "02:00:00:00:20:02", "200", "pe", "192.0.2.202", "label", "20200")
+        self.ok(
+            "fdb",
+            "add",
+            "02:00:00:00:20:02",
+            "200",
+            "pe",
+            "192.0.2.202",
+            "label",
+            "20200",
+        )
         self.ok("slot", "add", "200", "pe", "192.0.2.202", "label", "20200")
-        self.ok("fdb", "add", "02:00:00:00:20:03", "200", "pe", "192.0.2.203", "label", "20300")
+        self.ok(
+            "fdb",
+            "add",
+            "02:00:00:00:20:03",
+            "200",
+            "pe",
+            "192.0.2.203",
+            "label",
+            "20300",
+        )
         flooded = self.l2("PE 192.0.2.202 label 20200:")
         other = self.l2("PE 192.0.2.203 label 20300:")
         self.assertRegex(flooded, r": mpls-tunnel\d+, 1 addresses, a slot, flooded to$")
@@ -727,7 +756,10 @@ class TestCradle(VppAsfTestCase):
         # the address of this VTEP is nothing a tunnel to a PE is made of
         self.ok("vtep", "192.0.2.201")
         self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
-        self.assertEqual(self.l2("PE 192.0.2.203 label 20300:").split(":")[1].split(",")[0].strip(), other)
+        self.assertEqual(
+            self.l2("PE 192.0.2.203 label 20300:").split(":")[1].split(",")[0].strip(),
+            other,
+        )
 
         # A PE under another label is another remote. Its slot is deleted
         # without the label, which a client which withdraws it may not have:
@@ -743,7 +775,8 @@ class TestCradle(VppAsfTestCase):
             self.l2("PE 192.0.2.202 label 20200:"), r": mpls-tunnel\d+, 1 addresses$"
         )
         self.assertRegex(
-            self.vapi.cli("show bridge-domain 200 detail"), rf"{flooded} +\d+ +\d+ +1 +- +-"
+            self.vapi.cli("show bridge-domain 200 detail"),
+            rf"{flooded} +\d+ +\d+ +1 +- +-",
         )
         # one which is not there is not an error
         self.ok("slot", "del", "200", "pe", "192.0.2.202")
@@ -770,11 +803,6 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("label 3: reserved, or not a label of 20 bits", e)
         e = self.refused(3, "fdb", "add", mac, "200", "pe", "0.0.0.0", "label", "20200")
         self.assertIn("0.0.0.0 is not the address of a PE", e)
-        e = self.refused(
-            12, "fdb", "add", mac, "200", "pe", "192.0.2.202", "label", "20200", "esi",
-            "00:11:22:33:44:55:66:77:88:99",
-        )  # fmt: skip
-        self.assertIn("Ethernet segments are not implemented by VPP", e)
         self.assertEqual(self.stats()["fdb"], stats["fdb"])
 
         # The tunnels go with what is behind them, and the bridge domain
@@ -796,19 +824,16 @@ class TestCradle(VppAsfTestCase):
         """what VPP cannot do with a bridge domain is refused, and said"""
         mac = "02:00:00:00:00:02"
         before = self.stats()
-        e = self.refused(12, "fdb", "add", mac, "100", "sid", "2001:db8::1")
-        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
-        e = self.refused(
-            12, "fdb", "add", mac, "100", "vtep", "192.0.2.2", "esi",
-            "00:11:22:33:44:55:66:77:88:99",
-        )  # fmt: skip
-        self.assertIn("Ethernet segments are not implemented by VPP", e)
-        e = self.refused(12, "fdb", "add", mac, "100", "vtep", "192.0.2.2", "leaf")
-        self.assertIn("E-Tree is not implemented by VPP", e)
-        e = self.refused(12, "slot", "add", "100", "sid", "2001:db8::1")
-        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
+        e = self.refused(3, "fdb", "add", mac, "100", "sid", "192.0.2.1")
+        self.assertIn("a SID is an IPv6 address", e)
+        e = self.refused(3, "fdb", "add", mac, "100", "esi", "00:11:22")
+        self.assertIn("ESI '00:11:22' is not the identifier of an Ethernet segment", e)
+        e = self.refused(3, "slot", "add", "100", "sid", "192.0.2.1")
+        self.assertIn("a SID is an IPv6 address", e)
         # a frame to a group is flooded: there is no one place it is at
-        e = self.refused(3, "fdb", "add", "01:00:5e:00:00:01", "100", "vtep", "192.0.2.2")
+        e = self.refused(
+            3, "fdb", "add", "01:00:5e:00:00:01", "100", "vtep", "192.0.2.2"
+        )
         self.assertIn("is the address of a group", e)
         # the bridge domain 0 of VPP is the one which bridges nothing
         e = self.refused(3, "fdb", "add", mac, "0", "vtep", "192.0.2.2")
@@ -825,11 +850,851 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["l2_remotes"], before["l2_remotes"])
         self.assertEqual(after["fdb"], before["fdb"])
 
+    def test_bridge_srv6(self):
+        """a bridge domain over SRv6 has SIDs of its own and a relay to each SID it knows of"""
+        bd, mac, leaf = "600", "02:00:00:00:60:02", "02:00:00:00:60:03"
+        before = self.stats()
+        n_relays = re.search(
+            r"relays: (\d+),", self.vapi.cli("show cradle relays")
+        ).group(1)
+
+        def relay(line):
+            return re.search(r": (cradle-relay\d+)", self.l2(line)).group(1)
+
+        # The SIDs of this router for the bridge domain, which is made for
+        # them: what is sent to either comes in at one relay of the bridge
+        # domain, and each frame says who sent it.
+        self.ok("source", "fc00:1::1")
+        self.ok("sid", "add", "fc00:1:0:100::", "End.DT2U", "table", bd)
+        self.ok("sid", "add", "fc00:1:0:101::/64", "End.DT2M", "table", bd, "arg", "16")
+        line = self.l2(f"bridge domain {bd}:")
+        self.assertRegex(
+            line, r"0 remotes, 0 addresses set, 2 SIDs at cradle-relay\d+$"
+        )
+        rx = re.search(r"cradle-relay\d+$", line).group(0)
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"  {rx}: to nothing, drops everything", relays)
+        self.assertIn(f"  {rx}: core, as each frame says", relays)
+        sids = self.vapi.cli("show sr localsids")
+        self.assertRegex(sids, r"Behavior:\s+cradle.dt2")
+        self.assertRegex(sids, rf"Bridge domain: {bd}\n")
+        self.assertIn(f"Bridge domain: {bd}, an argument of 16 bits", sids)
+        self.assertIn(
+            f"cradle-srv6-end-dt2: bridge domain index",
+            self.vapi.cli("show ip6 fib fc00:1:0:101::/64"),
+        )
+        shown = self.vapi.cli("show cradle sids")
+        self.assertIn(f"SID fc00:1:0:100::/128 End.DT2U bridge domain {bd}", shown)
+        self.assertIn(
+            f"SID fc00:1:0:101::/64 End.DT2M bridge domain {bd} argument 16 bits", shown
+        )
+        dump = self.ok("dump", "srv6")
+        self.assertIn(f"sid fc00:1:0:100::/128 End.DT2U flavors 0 table {bd}", dump)
+        self.assertIn(f"sid fc00:1:0:101::/64 End.DT2M flavors 0 table {bd}", dump)
+        # set again as it is, it stays
+        self.ok("sid", "add", "fc00:1:0:101::/64", "End.DT2M", "table", bd, "arg", "16")
+        self.assertRegex(self.l2(f"bridge domain {bd}:"), rf"2 SIDs at {rx}$")
+        mid = self.stats()
+        self.assertEqual(mid["sids"], before["sids"] + 2)
+        self.assertEqual(mid["bridge_domains"], before["bridge_domains"] + 1)
+
+        # What is behind a SID of another router and what is flooded to
+        # one: a relay each, which puts the frame in a packet to the SID.
+        # There is no tunnel of VPP, and nothing to wait for.
+        self.ok("slot", "add", bd, "sid", "fc00:2:0:101::")
+        self.ok("fdb", "add", mac, bd, "sid", "fc00:2:0:100::")
+        self.assertRegex(
+            self.l2("SID fc00:2:0:101:::"),
+            r": cradle-relay\d+, 0 addresses, a slot, flooded to$",
+        )
+        self.assertRegex(
+            self.l2("SID fc00:2:0:100:::"), r": cradle-relay\d+, 1 addresses$"
+        )
+        slot, at = relay("SID fc00:2:0:101:::"), relay("SID fc00:2:0:100:::")
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"  {slot}: to SID fc00:2:0:101::\n", relays)
+        self.assertIn(f"  {at}: to SID fc00:2:0:100::\n", relays)
+        detail = self.vapi.cli(f"show bridge-domain {bd} detail")
+        self.assertRegex(detail, rf"{slot} +\d+ +\d+ +1 +- +\*")
+        self.assertRegex(detail, rf"{at} +\d+ +\d+ +1 +- +-")
+        self.assertRegex(detail, rf"{rx} +\d+ +\d+ +1 +- +-")
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* {at} ")
+        self.assertIn(
+            f"bridge domain {bd}: {mac} at SID fc00:2:0:100::",
+            self.vapi.cli("show cradle fdb"),
+        )
+        self.assertIn(
+            f"fdb {mac} bd {bd} ifindex 0 flags 2 remote fc00:2:0:100::",
+            self.ok("dump", "l2"),
+        )
+        mid = self.stats()
+        self.assertEqual(mid["l2_remotes"], before["l2_remotes"] + 2)
+        self.assertEqual(mid["l2_tunnels"], before["l2_tunnels"] + 2)
+
+        # E-Tree. An address of a leaf of the other router is behind a
+        # relay which sends on nothing of a leaf. The frames of the leaves
+        # here which are flooded go to the SID with the argument the other
+        # router gave for its leaves, and the other slot gets the rest.
+        self.ok("fdb", "add", leaf, bd, "sid", "fc00:2:0:100::", "leaf")
+        self.ok("etree", "leaf-arg", "7")
+        self.ok(
+            "slot", "add", bd, "sid", "fc00:2:0:101::", "leaf-sid", "fc00:2:0:101:9::"
+        )
+        self.assertIn("argument of the leaves 7", self.vapi.cli("show cradle l2"))
+        self.assertRegex(
+            self.l2("SID fc00:2:0:101::, of the leaves:"),
+            r": cradle-relay\d+, 0 addresses, a slot, flooded to through cradle-relay\d+$",
+        )
+        self.assertRegex(
+            self.l2("SID fc00:2:0:101:::"), r"flooded to through cradle-relay\d+$"
+        )
+        leaves = relay("SID fc00:2:0:101::, of the leaves:")
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"  {leaves}: to SID fc00:2:0:101:9::\n", relays)
+        self.assertRegex(relays, rf"cradle-relay\d+: to {leaves}, only-leaf\n")
+        self.assertRegex(relays, rf"cradle-relay\d+: to {slot}, not-leaf\n")
+        self.assertRegex(relays, rf"cradle-relay\d+: to {at}, not-leaf\n")
+        self.assertIn(
+            f"bridge domain {bd}: {leaf} at SID fc00:2:0:100::, of a leaf",
+            self.vapi.cli("show cradle fdb"),
+        )
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{leaf} .* cradle-relay")
+        self.assertNotRegex(self.vapi.cli("show l2fib all"), rf"{leaf} .* {at} ")
+        self.assertIn(
+            f"fdb {leaf} bd {bd} ifindex 0 flags 66 remote fc00:2:0:100::",
+            self.ok("dump", "l2"),
+        )
+        # the other router gives another argument: the relay sends there
+        self.ok(
+            "slot", "add", bd, "sid", "fc00:2:0:101::", "leaf-sid", "fc00:2:0:101:8::"
+        )
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"  {leaves}: to SID fc00:2:0:101:8::\n", relays)
+        self.assertNotIn("fc00:2:0:101:9::", relays)
+        # a router which says it has roots alone gets nothing of a leaf
+        self.ok("etree", "root-only", "fc00:3:0:101::", "0", "on")
+        self.ok("slot", "add", bd, "sid", "fc00:3:0:101::")
+        self.assertIn(
+            "fc00:3:0:101:: gets nothing of a leaf", self.vapi.cli("show cradle l2")
+        )
+        self.assertRegex(
+            self.l2("SID fc00:3:0:101:::"), r"flooded to through cradle-relay\d+$"
+        )
+        self.ok("etree", "root-only", "fc00:3:0:101::", "0", "off")
+        self.assertRegex(self.l2("SID fc00:3:0:101:::"), r", a slot, flooded to$")
+        mid = self.stats()
+        self.assertEqual(mid["l2_remotes"], before["l2_remotes"] + 4)
+        self.assertEqual(mid["l2_tunnels"], before["l2_tunnels"] + 4)
+        self.assertEqual(mid["etree_filters"], before["etree_filters"] + 1)
+
+        # the address the packets are sent from changes: the relays stay
+        relays = self.vapi.cli("show cradle relays")
+        self.ok("source", "fc00:1::9")
+        self.assertEqual(self.vapi.cli("show cradle relays"), relays)
+        self.assertEqual(self.stats()["l2_tunnel_adds"], mid["l2_tunnel_adds"])
+
+        # what is refused
+        e = self.refused(
+            3, "slot", "add", bd, "vtep", "fc00:2:0:101::", "leaf-sid", "fc00::1"
+        )
+        self.assertIn("etree_leaf_sid is of a slot to a SID", e)
+        e = self.refused(
+            3, "slot", "add", bd, "sid", "fc00:2:0:101::", "leaf-sid", "192.0.2.1"
+        )
+        self.assertIn("etree_leaf_sid '192.0.2.1' is not a SID", e)
+        e = self.refused(
+            3, "sid", "add", "fc00:1:0:102::/120", "End.DT2M", "table", bd, "arg", "16"
+        )
+        self.assertIn("an argument of 16 bits behind a SID of 120 bits", e)
+
+        # The slot of the leaves is deleted with any word for their SID. The
+        # bridge domain stays while it has a SID, and goes with the last.
+        self.ok("slot", "del", bd, "sid", "fc00:2:0:101::", "leaf-sid", "x")
+        self.assertIsNone(self.l2("SID fc00:2:0:101::, of the leaves:"))
+        self.assertRegex(self.l2("SID fc00:2:0:101:::"), r", a slot, flooded to$")
+        self.ok("slot", "del", bd, "sid", "fc00:2:0:101::")
+        self.ok("slot", "del", bd, "sid", "fc00:3:0:101::")
+        self.ok("fdb", "del", mac, bd)
+        self.ok("fdb", "del", leaf, bd)
+        self.ok("sid", "del", "fc00:1:0:100::")
+        self.assertRegex(
+            self.l2(f"bridge domain {bd}:"),
+            rf"0 remotes, 0 addresses set, 1 SIDs at {rx}$",
+        )
+        self.ok("sid", "del", "fc00:1:0:101::/64")
+        self.assertIsNone(self.l2(f"bridge domain {bd}:"))
+        self.assertNotIn("fc00:1:0:10", self.vapi.cli("show sr localsids"))
+        self.ok("etree", "leaf-arg", "0")
+        self.ok("source", "::")
+        after = self.stats()
+        for name in (
+            "sids",
+            "bridge_domains",
+            "l2_remotes",
+            "l2_tunnels",
+            "etree_filters",
+        ):
+            self.assertEqual(after[name], before[name], name)
+        self.assertEqual(after["l2_tunnel_errors"], before["l2_tunnel_errors"])
+        self.assertIn(f"relays: {n_relays},", self.vapi.cli("show cradle relays"))
+
+    def test_es(self):
+        """an Ethernet segment is kept: its ports, its other routers, where this one is not the forwarder"""
+        esi = "00:11:22:33:44:55:66:77:88:99"
+        before = self.stats()
+
+        # The ports are named before they are there, as those of a bridge
+        # domain are: there is nothing in VPP for the segment until one is.
+        self.ok("es", "set", esi, "e1", "e2")
+        self.ok("es", "role", esi, "100", "non-df")
+        self.ok("es", "role", esi, "200", "non-df", "single-active")
+        self.ok("es", "peers", esi, "192.0.2.2", "192.0.2.3")
+        self.assertRegex(
+            self.l2(f"segment {esi}:"),
+            r": index \d+, ports e1 e2, peers 192.0.2.2 \(\d+\) 192.0.2.3 \(\d+\)$",
+        )
+        show = self.vapi.cli("show cradle l2")
+        self.assertIn("  bridge domain 100: not the designated forwarder\n", show)
+        self.assertIn(
+            "  bridge domain 200: not the designated forwarder, single-active\n", show
+        )
+        stats = self.stats()
+        self.assertEqual(stats["es_segments"], before["es_segments"] + 1)
+        self.assertEqual(stats["es_sets"], before["es_sets"] + 1)
+        self.assertEqual(stats["es_roles"], before["es_roles"] + 2)
+        self.assertEqual(stats["es_peers"], before["es_peers"] + 1)
+        self.assertEqual(stats["es_ports"], before["es_ports"])
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+
+        # The designated forwarder is the one nothing is said of. The
+        # segment is set as a whole: its ports are the ones of the last call.
+        self.ok("es", "role", esi, "100", "df")
+        self.ok("es", "set", esi, "label", "77", "e2")
+        self.ok("es", "peers", esi, "192.0.2.3")
+        self.assertRegex(
+            self.l2(f"segment {esi}:"),
+            r": index \d+, label 77, ports e2, peers 192.0.2.3 \(\d+\)$",
+        )
+        show = self.vapi.cli("show cradle l2")
+        self.assertNotIn("bridge domain 100: not the designated forwarder", show)
+        self.assertIn("bridge domain 200: not the designated forwarder", show)
+
+        # what is not the identifier of a segment
+        e = self.refused(3, "es", "set", "00:11", "e1")
+        self.assertIn("ESI '00:11' is not the identifier of an Ethernet segment", e)
+        self.refused(3, "es", "role", esi + ":00", "100", "non-df")
+        self.refused(3, "es", "peers", "", "192.0.2.2")
+        self.refused(3, "es", "nhg", "00:11", "100")
+
+        # A segment goes as a whole, and one which is not there is not an
+        # error.
+        self.ok("es", "del", esi)
+        self.ok("es", "del", esi)
+        self.assertIsNone(self.l2(f"segment {esi}:"))
+        self.assertNotIn(
+            "not the designated forwarder", self.vapi.cli("show cradle l2")
+        )
+        after = self.stats()
+        self.assertEqual(after["es_segments"], before["es_segments"])
+        self.assertEqual(after["es_errors"], before["es_errors"])
+        self.assertEqual(after["bridge_domains"], before["bridge_domains"])
+
+    def test_es_group(self):
+        """an address behind a segment is behind the routers of the segment, while it has any"""
+        esi = "00:11:22:33:44:55:66:77:88:aa"
+        mac = "02:00:00:00:30:05"
+        before = self.stats()
+        self.ok("vni", "set", "300", "300")
+        self.ok("vtep", "192.0.2.1")
+
+        # The routers of a segment each have a tunnel as any other VTEP,
+        # and are not flooded to for being of a segment. One interface of
+        # the plugin stands for them all, in the group of the tunnels.
+        self.ok("es", "nhg", esi, "300", "vtep", "192.0.2.32", "vtep", "192.0.2.33")
+        group = self.l2(f"bridge domain 300, the routers of segment {esi}:")
+        self.assertRegex(
+            group,
+            r": VTEP 192.0.2.32, VTEP 192.0.2.33, cradle-relay\d+, 2 with a tunnel, 0 addresses$",
+        )
+        relay = re.search(r"cradle-relay\d+", group).group(0)
+        a = self.l2("VTEP 192.0.2.32:")
+        b = self.l2("VTEP 192.0.2.33:")
+        self.assertRegex(a, r": vxlan_tunnel\d+, 0 addresses, of 1 groups$")
+        self.assertRegex(b, r": vxlan_tunnel\d+, 0 addresses, of 1 groups$")
+        a = re.search(r"vxlan_tunnel\d+", a).group(0)
+        b = re.search(r"vxlan_tunnel\d+", b).group(0)
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"{relay}: to one of {a} {b}\n", relays)
+        # what comes in at a tunnel is from another router, and from that one
+        self.assertRegex(relays, rf"{a}: core peer \d+")
+        bd = self.vapi.cli("show bridge-domain 300 detail")
+        self.assertRegex(bd, rf"{relay} +\d+ +\d+ +1 +- +-")
+        self.assertRegex(bd, rf"{a} +\d+ +\d+ +1 +- +-")
+        stats = self.stats()
+        self.assertEqual(stats["es_groups"], before["es_groups"] + 1)
+        self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 2)
+
+        # An address behind the segment is at that interface, which sends
+        # a frame to one of the routers. No router is named with it.
+        self.ok("fdb", "add", mac, "300", "esi", esi)
+        self.ok("fdb", "add", "02:00:00:00:30:06", "300", "vtep", "192.0.2.33")
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"{mac} .* no +- +- +- +{relay}")
+        self.assertRegex(fib, rf"02:00:00:00:30:06 .* {b}")
+        self.assertIn(
+            f"bridge domain 300: {mac} at segment {esi}\n",
+            self.vapi.cli("show cradle fdb"),
+        )
+        self.assertIn(f"fdb {mac} bd 300 ifindex 0 flags 18\n", self.ok("dump", "l2"))
+        self.assertRegex(self.l2("VTEP 192.0.2.33:"), r", 1 addresses, of 1 groups$")
+        # the same again changes nothing
+        self.ok("fdb", "add", mac, "300", "esi", esi)
+        self.ok("es", "nhg", esi, "300", "vtep", "192.0.2.32", "vtep", "192.0.2.33")
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+        self.assertEqual(self.vapi.cli("show cradle relays"), relays)
+
+        # A router leaves the segment: nothing is said of the address. The
+        # router goes with its tunnel if nothing else is behind it.
+        self.ok("es", "nhg", esi, "300", "vtep", "192.0.2.33")
+        self.assertIsNone(self.l2("VTEP 192.0.2.32:"))
+        self.assertIn(f"{relay}: to one of {b}\n", self.vapi.cli("show cradle relays"))
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* {relay}")
+        self.assertRegex(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:"),
+            r": VTEP 192.0.2.33, cradle-relay\d+, 1 with a tunnel, 1 addresses$",
+        )
+
+        # The last one leaves: the address is known and is nowhere, so a
+        # frame to it is flooded as one to an address which is not known.
+        self.ok("es", "nhg", esi, "300")
+        self.assertNotIn(mac, self.vapi.cli("show l2fib all"))
+        self.assertIn(
+            f"bridge domain 300: {mac} at segment {esi}, not in VPP\n",
+            self.vapi.cli("show cradle fdb"),
+        )
+        self.assertEqual(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:").split(": ")[1],
+            "none, 0 with a tunnel, 1 addresses",
+        )
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.33:"), r": vxlan_tunnel\d+, 1 addresses$"
+        )
+        self.assertNotIn("cradle-relay", self.vapi.cli("show bridge-domain 300 detail"))
+
+        # Of a segment which has one router at a time the first is the one
+        # which gets every frame, and the address is in VPP again.
+        self.ok(
+            "es", "nhg", esi, "300", "single-active",
+            "vtep", "192.0.2.34", "vtep", "192.0.2.32",
+        )  # fmt: skip
+        group = self.l2(f"bridge domain 300, the routers of segment {esi}:")
+        self.assertRegex(
+            group,
+            r": VTEP 192.0.2.34, VTEP 192.0.2.32, single-active, cradle-relay\d+, 2 with",
+        )
+        relay = re.search(r"cradle-relay\d+", group).group(0)
+        first = re.search(r"vxlan_tunnel\d+", self.l2("VTEP 192.0.2.34:")).group(0)
+        self.assertIn(
+            f"{relay}: to the first of {first} ", self.vapi.cli("show cradle relays")
+        )
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* {relay}")
+
+        # a router which has no tunnel is not one a frame is sent to
+        self.ok("vni", "del", "300")
+        self.assertNotIn(mac, self.vapi.cli("show l2fib all"))
+        self.assertRegex(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:"),
+            r", 0 with a tunnel, 1 addresses$",
+        )
+        self.assertRegex(
+            self.vapi.cli("show cradle relays"), r"cradle-relay\d+: to nothing\n"
+        )
+        self.ok("vni", "set", "300", "300")
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* cradle-relay\d+")
+
+        # A PE is a router of a segment as a VTEP is.
+        self.ok("es", "nhg", esi, "300", "pe", "192.0.2.35", "30300")
+        self.assertRegex(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:"),
+            r": PE 192.0.2.35 label 30300, cradle-relay\d+, 1 with a tunnel, 1 addresses$",
+        )
+        self.assertRegex(
+            self.vapi.cli("show cradle relays"), r"to one of mpls-tunnel\d+"
+        )
+        # And so is a SID, the End.DT2U SID of a router: a relay sends to it.
+        self.ok("es", "nhg", esi, "300", "sid", "2001:db8::1")
+        self.assertRegex(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:"),
+            r": SID 2001:db8::1, cradle-relay\d+, 1 with a tunnel, 1 addresses$",
+        )
+        self.assertRegex(
+            self.l2("SID 2001:db8::1:"), r": cradle-relay\d+, 0 addresses, of 1 groups$"
+        )
+        self.assertRegex(
+            self.vapi.cli("show cradle relays"), r"to one of cradle-relay\d+\n"
+        )
+        self.assertRegex(self.vapi.cli("show cradle relays"), r": to SID 2001:db8::1\n")
+        self.assertIsNone(self.l2("PE 192.0.2.35"))
+        e = self.refused(3, "es", "nhg", esi, "300", "sid", "192.0.2.1")
+        self.assertIn("a SID is an IPv6 address", e)
+        self.ok("es", "nhg", esi, "300", "pe", "192.0.2.35", "30300")
+        self.assertIsNone(self.l2("SID 2001:db8::1:"))
+        self.assertRegex(
+            self.l2(f"bridge domain 300, the routers of segment {esi}:"),
+            r": PE 192.0.2.35 label 30300, cradle-relay\d+, 1 with a tunnel, 1 addresses$",
+        )
+
+        # The segment goes: so do its routers, and the address stays as one
+        # which is nowhere until it is deleted or set anew.
+        self.ok("es", "del", esi)
+        self.assertNotIn(mac, self.vapi.cli("show l2fib all"))
+        self.assertIsNone(self.l2("PE 192.0.2.35"))
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+        self.ok("fdb", "add", mac, "300", "vtep", "192.0.2.33")
+        self.assertIsNone(self.l2(f"bridge domain 300, the routers of segment {esi}:"))
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* vxlan_tunnel\d+")
+
+        self.ok("fdb", "del", mac, "300")
+        self.ok("fdb", "del", "02:00:00:00:30:06", "300")
+        self.ok("vni", "del", "300")
+        self.assertIsNone(self.l2("bridge domain 300:"))
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn("relays: 0,", relays)
+        self.assertIn("origins: 0", relays)
+        after = self.stats()
+        self.assertEqual(after["es_groups"], before["es_groups"])
+        self.assertEqual(after["es_segments"], before["es_segments"])
+        self.assertEqual(after["l2_tunnels"], before["l2_tunnels"])
+        self.assertEqual(after["l2_remotes"], before["l2_remotes"])
+        self.assertEqual(after["bridge_domains"], before["bridge_domains"])
+        self.assertEqual(after["fdb"], before["fdb"])
+        self.assertEqual(after["l2_tunnel_errors"], before["l2_tunnel_errors"])
+
+    def test_es_mpls(self):
+        """the frames of a segment go to a PE of it under the label of the segment, and come so"""
+        esi = "00:11:22:33:44:55:66:77:88:bb"
+        before = self.stats()
+        self.ok("nexthop", "231")
+        self.ok("ilm", "add", "23100", "231", "pop-l2", "table", "310")
+        self.ok("slot", "add", "310", "pe", "192.0.2.32", "label", "20320")
+        self.ok("slot", "add", "310", "pe", "192.0.2.33", "label", "20330")
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+
+        # The slot of a segment to a PE: a tunnel with the label the PE gave
+        # for the segment under the one of the bridge domain. A relay is
+        # flooded to in its place, which sends on the frames of the segment.
+        self.ok(
+            "slot", "add", "310", "pe", "192.0.2.32", "label", "20320",
+            "esi", esi, "esi-label", "88",
+        )  # fmt: skip
+        mine = self.l2(f"PE 192.0.2.32 label 20320 and 88, of segment {esi}:")
+        self.assertRegex(
+            mine,
+            r": mpls-tunnel\d+, 0 addresses, a slot, flooded to through cradle-relay\d+$",
+        )
+        self.assertIn(
+            "labels:[[20320 pipe ttl:255 exp:0][88 pipe ttl:255 exp:0]]",
+            self.vapi.cli("show mpls tunnel"),
+        )
+        segment = self.l2(f"segment {esi}:")
+        self.assertRegex(segment, r": index \d+, not set, 1 slots$")
+        index = re.search(r"index (\d+)", segment).group(1)
+        # The slot of that PE which is of no segment gets the frames of
+        # every other, through a relay too. The one of another PE is as it
+        # was.
+        plain = self.l2("PE 192.0.2.32 label 20320:")
+        self.assertRegex(
+            plain,
+            r": mpls-tunnel\d+, 0 addresses, a slot, flooded to through cradle-relay\d+$",
+        )
+        self.assertRegex(
+            self.l2("PE 192.0.2.33 label 20330:"),
+            r": mpls-tunnel\d+, 0 addresses, a slot, flooded to$",
+        )
+        relays = self.vapi.cli("show cradle relays")
+        for line, rule in ((mine, "only-segment"), (plain, "not-segment")):
+            tunnel = re.search(r"mpls-tunnel\d+", line).group(0)
+            gate = re.search(r"cradle-relay\d+", line).group(0)
+            self.assertIn(f"{gate}: to {tunnel}, {rule} {index}\n", relays)
+            bd = self.vapi.cli("show bridge-domain 310 detail")
+            self.assertRegex(bd, rf"{gate} +\d+ +\d+ +1 +- +\*")
+            self.assertRegex(bd, rf"{tunnel} +\d+ +\d+ +1 +- +-")
+        stats = self.stats()
+        self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 3)
+        self.assertEqual(stats["es_segments"], before["es_segments"] + 1)
+
+        # The same again changes nothing. A segment has one slot to a PE:
+        # other labels take the place of the ones it had.
+        self.ok(
+            "slot", "add", "310", "pe", "192.0.2.32", "label", "20320",
+            "esi", esi, "esi-label", "88",
+        )  # fmt: skip
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+        self.ok(
+            "slot", "add", "310", "pe", "192.0.2.32", "label", "20320",
+            "esi", esi, "esi-label", "89",
+        )  # fmt: skip
+        self.assertIsNone(
+            self.l2(f"PE 192.0.2.32 label 20320 and 88, of segment {esi}:")
+        )
+        self.assertIsNotNone(
+            self.l2(f"PE 192.0.2.32 label 20320 and 89, of segment {esi}:")
+        )
+        self.assertEqual(self.stats()["l2_tunnels"], stats["l2_tunnels"])
+        self.assertRegex(
+            self.l2("PE 192.0.2.32 label 20320:"), r"flooded to through cradle"
+        )
+
+        # The slot of the PE goes without that of the segment, and comes
+        # back to what it was.
+        self.ok("slot", "del", "310", "pe", "192.0.2.32")
+        self.assertIsNone(self.l2("PE 192.0.2.32 label 20320:"))
+        self.assertIsNotNone(
+            self.l2(f"PE 192.0.2.32 label 20320 and 89, of segment {esi}:")
+        )
+        self.ok("slot", "add", "310", "pe", "192.0.2.32", "label", "20320")
+        self.assertRegex(
+            self.l2("PE 192.0.2.32 label 20320:"), r"flooded to through cradle"
+        )
+        # The one of the segment is deleted by the segment, without the
+        # labels: the PE then gets every frame through its other slot.
+        self.ok("slot", "del", "310", "pe", "192.0.2.32", "esi", esi)
+        self.assertIsNone(
+            self.l2(f"PE 192.0.2.32 label 20320 and 89, of segment {esi}:")
+        )
+        self.assertRegex(
+            self.l2("PE 192.0.2.32 label 20320:"),
+            r": mpls-tunnel\d+, 0 addresses, a slot, flooded to$",
+        )
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+        self.assertIsNone(self.l2(f"segment {esi}:"))
+        self.ok("slot", "del", "310", "pe", "192.0.2.32", "esi", esi)
+
+        # The label this router gave for the segment: a frame which comes
+        # with it comes in where one of a port of the segment would be
+        # from. Without a port of the segment here there is no such place,
+        # and the frame comes in where one without the label does.
+        self.ok("es", "set", esi, "label", "77", "e1")
+        fib = self.vapi.cli("show mpls fib 23100")
+        self.assertRegex(
+            fib, r"cradle-mpls-pop-l2: bridge domain index \d+, at loop\d+"
+        )
+        self.assertNotIn("under label 77", fib)
+
+        # what is not a slot of a segment
+        e = self.refused(
+            3, "slot", "add", "310", "vtep", "192.0.2.32", "esi", esi, "esi-label", "88"
+        )
+        self.assertIn("a slot for an Ethernet segment is one to a PE", e)
+        e = self.refused(
+            3, "slot", "add", "310", "pe", "192.0.2.32", "label", "20320",
+            "esi", esi, "esi-label", "3",
+        )  # fmt: skip
+        self.assertIn("label 3 of the segment: reserved, or not a label of 20 bits", e)
+        e = self.refused(
+            3,
+            "slot",
+            "add",
+            "310",
+            "pe",
+            "192.0.2.32",
+            "label",
+            "20320",
+            "esi-label",
+            "88",
+        )
+        self.assertIn("esi_label is the label of a segment, and esi names none", e)
+        self.refused(
+            3, "slot", "add", "310", "pe", "192.0.2.32", "label", "20320",
+            "esi", "00:11", "esi-label", "88",
+        )  # fmt: skip
+
+        self.ok("es", "del", esi)
+        self.ok("slot", "del", "310", "pe", "192.0.2.32")
+        self.ok("slot", "del", "310", "pe", "192.0.2.33")
+        self.ok("ilm", "del", "23100")
+        self.assertIsNone(self.l2("bridge domain 310:"))
+        after = self.stats()
+        self.assertEqual(after["l2_tunnels"], before["l2_tunnels"])
+        self.assertEqual(after["l2_remotes"], before["l2_remotes"])
+        self.assertEqual(after["es_segments"], before["es_segments"])
+        self.assertEqual(after["bridge_domains"], before["bridge_domains"])
+        self.assertEqual(after["l2_tunnel_errors"], before["l2_tunnel_errors"])
+
+    def test_etree(self):
+        """E-Tree: what a leaf sent goes to no leaf, here or on another router"""
+        esi = "00:11:22:33:44:55:66:77:88:cc"
+        before = self.stats()
+        self.ok("nexthop", "241")
+        self.ok("ilm", "add", "24100", "241", "pop-l2", "table", "410")
+        self.ok("slot", "add", "410", "pe", "192.0.2.42", "label", "20420")
+        self.ok("slot", "add", "410", "pe", "192.0.2.43", "label", "20430")
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+
+        # A leaf port is named before it is there. linux-cp is not loaded
+        # here, so it never is.
+        self.ok("etree", "role", "e1", "leaf")
+        self.assertIn(
+            "leaf port e1: not a port of a bridge domain",
+            self.vapi.cli("show cradle l2"),
+        )
+        self.ok("etree", "role", "e1", "leaf")
+        self.assertEqual(self.stats()["etree_leaves"], before["etree_leaves"] + 1)
+
+        # The label this router gave for its leaves: a frame which comes
+        # with it under a label of a bridge domain comes in at an interface
+        # of its own, which says that a leaf sent it.
+        self.ok("etree", "leaf-label", "777")
+        self.assertIn("label of the leaves 777", self.vapi.cli("show cradle l2"))
+        fib = self.vapi.cli("show mpls fib 24100")
+        rx = re.search(r"under label 777 at (cradle-relay\d+)", fib).group(1)
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"{rx}: to nothing, drops everything\n", relays)
+        self.assertIn(f"{rx}: core leaf\n", relays)
+        self.assertRegex(
+            self.vapi.cli("show bridge-domain 410 detail"), rf"{rx} +\d+ +\d+ +1 +- +-"
+        )
+        self.ok("etree", "leaf-label", "778")
+        fib = self.vapi.cli("show mpls fib 24100")
+        self.assertNotIn("under label 777", fib)
+        self.assertIn("under label 778 at cradle-relay", fib)
+
+        # The slot of the leaves to a PE: a tunnel with the label the PE
+        # gave for its leaves under the one of the bridge domain, and a
+        # relay in the flood list which sends on what a leaf port sent. The
+        # other slot of that PE gets the rest, and one of a segment too.
+        self.ok(
+            "slot",
+            "add",
+            "410",
+            "pe",
+            "192.0.2.42",
+            "label",
+            "20420",
+            "leaf-label",
+            "888",
+        )
+        self.ok(
+            "slot", "add", "410", "pe", "192.0.2.42", "label", "20420",
+            "esi", esi, "esi-label", "99",
+        )  # fmt: skip
+        leaves = self.l2("PE 192.0.2.42 label 20420 and 888, of the leaves:")
+        plain = self.l2("PE 192.0.2.42 label 20420:")
+        segment = self.l2(f"PE 192.0.2.42 label 20420 and 99, of segment {esi}:")
+        index = re.search(r"index (\d+)", self.l2(f"segment {esi}:")).group(1)
+        self.assertIn(
+            "labels:[[20420 pipe ttl:255 exp:0][888 pipe ttl:255 exp:0]]",
+            self.vapi.cli("show mpls tunnel"),
+        )
+        relays = self.vapi.cli("show cradle relays")
+        for line, rule in (
+            (leaves, "only-leaf"),
+            (plain, f"not-leaf not-segment {index}"),
+            (segment, f"not-leaf only-segment {index}"),
+        ):
+            self.assertRegex(line, r", a slot, flooded to through cradle-relay\d+$")
+            tunnel = re.search(r"mpls-tunnel\d+", line).group(0)
+            gate = re.search(r"cradle-relay\d+", line).group(0)
+            self.assertIn(f"{gate}: to {tunnel}, {rule}\n", relays)
+        self.assertRegex(
+            self.l2("PE 192.0.2.43 label 20430:"), r", a slot, flooded to$"
+        )
+
+        # The leaves have one slot to a PE: other labels take the place of
+        # the ones it had. It is deleted by a label of the leaves, any.
+        stats = self.stats()
+        self.ok(
+            "slot",
+            "add",
+            "410",
+            "pe",
+            "192.0.2.42",
+            "label",
+            "20420",
+            "leaf-label",
+            "888",
+        )
+        self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
+        self.ok(
+            "slot",
+            "add",
+            "410",
+            "pe",
+            "192.0.2.42",
+            "label",
+            "20420",
+            "leaf-label",
+            "889",
+        )
+        self.assertIsNone(self.l2("PE 192.0.2.42 label 20420 and 888, of the leaves:"))
+        self.assertIsNotNone(
+            self.l2("PE 192.0.2.42 label 20420 and 889, of the leaves:")
+        )
+        self.assertEqual(self.stats()["l2_tunnels"], stats["l2_tunnels"])
+        self.ok("slot", "del", "410", "pe", "192.0.2.42", "esi", esi)
+        self.assertRegex(
+            self.l2("PE 192.0.2.42 label 20420:"), r"flooded to through cradle"
+        )
+        self.ok("slot", "del", "410", "pe", "192.0.2.42", "leaf-label", "1")
+        self.assertIsNone(self.l2("PE 192.0.2.42 label 20420 and 889, of the leaves:"))
+        self.assertRegex(
+            self.l2("PE 192.0.2.42 label 20420:"), r", a slot, flooded to$"
+        )
+        self.ok("slot", "del", "410", "pe", "192.0.2.42", "leaf-label", "1")
+
+        # A router which cannot be told what a leaf sent gets none of it:
+        # the client names the slot.
+        self.ok("etree", "root-only", "192.0.2.43", "20430", "on")
+        self.assertIn(
+            "192.0.2.43 label 20430 gets nothing of a leaf",
+            self.vapi.cli("show cradle l2"),
+        )
+        line = self.l2("PE 192.0.2.43 label 20430:")
+        gate = re.search(r"flooded to through (cradle-relay\d+)$", line).group(1)
+        tunnel = re.search(r"mpls-tunnel\d+", line).group(0)
+        self.assertIn(
+            f"{gate}: to {tunnel}, not-leaf\n", self.vapi.cli("show cradle relays")
+        )
+        self.assertRegex(
+            self.l2("PE 192.0.2.42 label 20420:"), r", a slot, flooded to$"
+        )
+        self.ok("etree", "root-only", "192.0.2.43", "20430", "off")
+        self.assertRegex(
+            self.l2("PE 192.0.2.43 label 20430:"), r", a slot, flooded to$"
+        )
+
+        # VXLAN: a VTEP which has leaves alone, which the client may name
+        # before the tunnel is there. What comes from it is of a leaf, and
+        # nothing of a leaf is flooded to it.
+        self.ok("etree", "remote", "420", "192.0.2.44", "leaf-only")
+        self.ok("vni", "set", "4200", "420")
+        self.ok("vtep", "192.0.2.4")
+        self.ok("slot", "add", "420", "vtep", "192.0.2.44")
+        self.ok("slot", "add", "420", "vtep", "192.0.2.45")
+        self.assertIn(
+            "bridge domain 420: 192.0.2.44 has leaves alone",
+            self.vapi.cli("show cradle l2"),
+        )
+        line = self.l2("VTEP 192.0.2.44:")
+        gate = re.search(r"flooded to through (cradle-relay\d+)$", line).group(1)
+        tunnel = re.search(r"vxlan_tunnel\d+", line).group(0)
+        relays = self.vapi.cli("show cradle relays")
+        self.assertIn(f"{gate}: to {tunnel}, not-leaf\n", relays)
+        self.assertRegex(relays, rf"{tunnel}: core leaf peer \d+\n")
+        bd = self.vapi.cli("show bridge-domain 420 detail")
+        self.assertRegex(bd, rf"{gate} +\d+ +\d+ +1 +- +\*")
+        self.assertRegex(bd, rf"{tunnel} +\d+ +\d+ +1 +- +-")
+        other = re.search(r"vxlan_tunnel\d+", self.l2("VTEP 192.0.2.45:")).group(0)
+        self.assertRegex(relays, rf"{other}: core peer \d+\n")
+        self.assertRegex(self.l2("VTEP 192.0.2.45:"), r", a slot, flooded to$")
+
+        # An address of a leaf of another router is in the L2 FIB at a
+        # relay, which sends on to the tunnel what no leaf sent: one relay
+        # for all the addresses behind a tunnel.
+        macs = ["02:00:00:00:42:01", "02:00:00:00:42:02", "02:00:00:00:42:03"]
+        self.ok("fdb", "add", macs[0], "420", "vtep", "192.0.2.44", "leaf")
+        self.ok("fdb", "add", macs[1], "420", "vtep", "192.0.2.44", "leaf")
+        self.ok("fdb", "add", macs[2], "420", "vtep", "192.0.2.45")
+        show = self.vapi.cli("show cradle l2")
+        filter_ = re.search(
+            rf"{tunnel}: 2 addresses of leaves, at (cradle-relay\d+)", show
+        ).group(1)
+        self.assertNotEqual(filter_, gate)
+        self.assertIn(
+            f"{filter_}: to {tunnel}, not-leaf\n", self.vapi.cli("show cradle relays")
+        )
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"{macs[0]} .* {filter_}")
+        self.assertRegex(fib, rf"{macs[1]} .* {filter_}")
+        self.assertRegex(fib, rf"{macs[2]} .* {other}")
+        self.assertIn(
+            f"{macs[0]} at VTEP 192.0.2.44, of a leaf", self.vapi.cli("show cradle fdb")
+        )
+        self.assertEqual(self.stats()["etree_filters"], before["etree_filters"] + 1)
+        # set again as it is, VPP is not told; as of a root, it moves
+        self.ok("fdb", "add", macs[0], "420", "vtep", "192.0.2.44", "leaf")
+        self.ok("fdb", "add", macs[1], "420", "vtep", "192.0.2.44")
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"{macs[0]} .* {filter_}")
+        self.assertRegex(fib, rf"{macs[1]} .* {tunnel}")
+        self.ok("fdb", "add", macs[2], "420", "vtep", "192.0.2.45", "leaf")
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{macs[2]} .* cradle-relay")
+        self.assertEqual(self.stats()["etree_filters"], before["etree_filters"] + 2)
+        # the relay goes with the last address
+        for mac in macs:
+            self.ok("fdb", "del", mac, "420")
+        self.assertEqual(self.stats()["etree_filters"], before["etree_filters"])
+        self.assertNotIn("addresses of leaves", self.vapi.cli("show cradle l2"))
+
+        # the VTEP has roots again
+        self.ok("etree", "remote", "420", "192.0.2.44", "mixed")
+        self.assertRegex(self.l2("VTEP 192.0.2.44:"), r", a slot, flooded to$")
+        self.assertRegex(
+            self.vapi.cli("show cradle relays"), rf"{tunnel}: core peer \d+\n"
+        )
+
+        # what is not said of leaves
+        e = self.refused(3, "etree", "leaf-label", "3")
+        self.assertIn("label 3 of the leaves: reserved, or not a label of 20 bits", e)
+        e = self.refused(
+            3,
+            "slot",
+            "add",
+            "410",
+            "pe",
+            "192.0.2.42",
+            "label",
+            "20420",
+            "leaf-label",
+            "3",
+        )
+        self.assertIn("label 3 of the leaves: reserved, or not a label of 20 bits", e)
+        e = self.refused(
+            3, "slot", "add", "420", "vtep", "192.0.2.44", "leaf-label", "888"
+        )
+        self.assertIn(
+            "a slot for the leaves of an E-Tree is one to a PE, with its label", e
+        )
+        e = self.refused(
+            3, "slot", "add", "410", "pe", "192.0.2.42", "label", "20420",
+            "esi", esi, "esi-label", "99", "leaf-label", "888",
+        )  # fmt: skip
+        self.assertIn("a slot is for a segment or for the leaves, not for both", e)
+        self.refused(3, "etree", "remote", "0", "192.0.2.44", "leaf-only")
+        self.refused(3, "etree", "remote", "420", "nowhere", "leaf-only")
+        self.refused(3, "etree", "root-only", "nowhere", "20430", "on")
+
+        self.ok("etree", "leaf-label", "0")
+        self.assertNotIn("under label", self.vapi.cli("show mpls fib 24100"))
+        self.ok("etree", "role", "e1", "root")
+        self.ok("slot", "del", "420", "vtep", "192.0.2.44")
+        self.ok("slot", "del", "420", "vtep", "192.0.2.45")
+        self.ok("vni", "del", "4200")
+        self.ok("slot", "del", "410", "pe", "192.0.2.42")
+        self.ok("slot", "del", "410", "pe", "192.0.2.43")
+        self.ok("ilm", "del", "24100")
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+        self.assertIsNone(self.l2("bridge domain 410:"))
+        self.assertIsNone(self.l2("bridge domain 420:"))
+        after = self.stats()
+        for name in (
+            "l2_tunnels", "l2_remotes", "bridge_domains", "l2_tunnel_errors", "es_segments",
+            "etree_leaves", "etree_leaf_only", "etree_root_only", "etree_filters",
+        ):  # fmt: skip
+            self.assertEqual(after[name], before[name], name)
+        # the label and the bridge domain which were refused
+        self.assertEqual(after["etree_errors"], before["etree_errors"] + 2)
+
     def test_xconnect_refused(self):
         """a cross-connect is checked before its port is looked for"""
         before = self.stats()
-        e = self.refused(12, "xc", "add", "e1", "sid", "2001:db8::1")
-        self.assertIn("EVPN over SRv6 is not implemented by VPP", e)
+        relays = self.vapi.cli("show cradle relays")
+        e = self.refused(3, "xc", "add", "e1", "sid", "192.0.2.1")
+        self.assertIn("a SID is an IPv6 address", e)
+        e = self.refused(3, "xc", "add", "e1", "sid", "::")
+        self.assertIn(":: is not a SID", e)
+        e = self.refused(3, "xc", "add", "e1", "sid", "2001:db8::1", "local", "ff02::1")
+        self.assertIn("ff02::1 is not a SID", e)
         e = self.refused(3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "0")
         self.assertIn("0 is not a VNI", e)
         e = self.refused(
@@ -841,17 +1706,36 @@ class TestCradle(VppAsfTestCase):
         e = self.refused(3, "xc", "add", "e1", "pe", "192.0.2.2", "label", "3")
         self.assertIn("label 3: reserved, or not a label of 20 bits", e)
         e = self.refused(
-            3, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "local", "1048576"
+            3,
+            "xc",
+            "add",
+            "e1",
+            "pe",
+            "192.0.2.2",
+            "label",
+            "24000",
+            "local",
+            "1048576",
         )
         self.assertIn("label 1048576: reserved, or not a label of 20 bits", e)
         e = self.refused(3, "xc", "add", "e1", "pe", "224.0.0.1", "label", "24000")
         self.assertIn("224.0.0.1 is not the address of a PE", e)
-        e = self.refused(3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "vid", "4095")
+        e = self.refused(
+            3, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "vid", "4095"
+        )
         self.assertIn("4095 is not a VLAN", e)
         # a port is an interface linux-cp has a pair for: none here
-        self.refused(9, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "local", "101")
-        self.refused(9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "local", "24001")
-        self.refused(9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "vid", "30")
+        self.refused(
+            9, "xc", "add", "e1", "vtep", "192.0.2.2", "vni", "100", "local", "101"
+        )
+        self.refused(
+            9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "local", "24001"
+        )
+        self.refused(
+            9, "xc", "add", "e1", "pe", "192.0.2.2", "label", "24000", "vid", "30"
+        )
+        self.refused(9, "xc", "add", "e1", "sid", "2001:db8::1")
+        self.refused(9, "xc", "add", "e1", "sid", "2001:db8::1", "local", "2001:db8::2")
         # and it has a name
         self.refused(3, "xc", "add", "", "vtep", "192.0.2.2", "vni", "100")
         # one which is not there is not an error
@@ -861,10 +1745,14 @@ class TestCradle(VppAsfTestCase):
         after = self.stats()
         self.assertEqual(after["xconnects"], 0)
         self.assertEqual(after["xconnect_adds"], before["xconnect_adds"])
-        self.assertEqual(after["xconnect_errors"], before["xconnect_errors"] + 11)
-        self.assertEqual(after["xconnect_dels_absent"], before["xconnect_dels_absent"] + 2)
+        self.assertEqual(after["xconnect_errors"], before["xconnect_errors"] + 15)
+        self.assertEqual(
+            after["xconnect_dels_absent"], before["xconnect_dels_absent"] + 2
+        )
         self.assertEqual(after["l2_tunnels"], before["l2_tunnels"])
         self.assertEqual(after["labels"], before["labels"])
+        self.assertEqual(after["sids"], before["sids"])
+        self.assertEqual(self.vapi.cli("show cradle relays"), relays)
         self.assertNotIn("cross-connect", self.vapi.cli("show cradle l2"))
 
     def test_irb(self):
@@ -879,7 +1767,8 @@ class TestCradle(VppAsfTestCase):
         self.ok("vni", "l3", "5000", "5010", me)
         line = self.l2("L3 VNI 5000:")
         self.assertRegex(
-            line, rf"^L3 VNI 5000: loop\d+, bridge domain \d+ of VPP, table 5010, this router {me}$"
+            line,
+            rf"^L3 VNI 5000: loop\d+, bridge domain \d+ of VPP, table 5010, this router {me}$",
         )
         bvi = re.search(r"loop\d+", line).group(0)
         bd = re.search(r"bridge domain (\d+)", line).group(1)
@@ -904,7 +1793,9 @@ class TestCradle(VppAsfTestCase):
             r"src 192.0.2.50 dst 192.0.2.52 src_port 4789 dst_port 4789 vni 5000",
         )
         self.assertRegex(self.vapi.cli("show l2fib all"), rf"{far} .* {tunnel}")
-        self.assertRegex(self.vapi.cli("show ip neighbor"), rf"192.0.2.52 +S\S* +{far} +{bvi}")
+        self.assertRegex(
+            self.vapi.cli("show ip neighbor"), rf"192.0.2.52 +S\S* +{far} +{bvi}"
+        )
         fib = self.vapi.cli("show ip fib table 5010 10.231.0.0/24")
         self.assertIn(f"ipv4 via 192.0.2.52 {bvi}", fib)
         self.assertIn("0200000002ff0200000001ff0800", fib)
@@ -921,14 +1812,34 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(stats["l2_tunnels"], before["l2_tunnels"] + 1)
 
         # another nexthop to the same router: the same tunnel
-        self.ok("nexthop", "232", "via", "10.255.0.32", "vtep", "192.0.2.52", "vni", "5000", "rmac", far)
+        self.ok(
+            "nexthop",
+            "232",
+            "via",
+            "10.255.0.32",
+            "vtep",
+            "192.0.2.52",
+            "vni",
+            "5000",
+            "rmac",
+            far,
+        )
         self.assertRegex(self.l2("VTEP 192.0.2.52:"), r", 2 nexthops$")
         self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
 
         # A nexthop into a VNI which is not set, as BGP may have a route
         # before the device of the VNI is there: what is needed is made, and
         # the routed interface is down until the VNI is set.
-        self.ok("nexthop", "233", "vtep", "192.0.2.53", "vni", "5001", "rmac", "02:00:00:00:03:ff")
+        self.ok(
+            "nexthop",
+            "233",
+            "vtep",
+            "192.0.2.53",
+            "vni",
+            "5001",
+            "rmac",
+            "02:00:00:00:03:ff",
+        )
         self.ok("route", "add", "10.233.0.0/24", "233", "table", "5011")
         self.assertRegex(self.l2("L3 VNI 5001:"), r"bridge domain \d+ of VPP, not set$")
         self.assertIn("dpo-drop", self.vapi.cli("show ip fib table 5011 10.233.0.0/24"))
@@ -942,13 +1853,25 @@ class TestCradle(VppAsfTestCase):
         # the address of this router, and the table, are changed in place
         stats = self.stats()
         self.ok("vni", "l3", "5000", "5012", "02:00:00:00:01:aa")
-        self.assertRegex(self.l2("L3 VNI 5000:"), rf"{bvi}, .*, table 5012, this router 02:00:00:00:01:aa$")
+        self.assertRegex(
+            self.l2("L3 VNI 5000:"),
+            rf"{bvi}, .*, table 5012, this router 02:00:00:00:01:aa$",
+        )
         self.assertIn(
             "0200000002ff0200000001aa0800",
             self.vapi.cli("show ip fib table 5010 10.231.0.0/24"),
         )
         # and so is the address of the router at the other VTEP
-        self.ok("nexthop", "231", "vtep", "192.0.2.52", "vni", "5000", "rmac", "02:00:00:00:02:aa")
+        self.ok(
+            "nexthop",
+            "231",
+            "vtep",
+            "192.0.2.52",
+            "vni",
+            "5000",
+            "rmac",
+            "02:00:00:00:02:aa",
+        )
         fib = self.vapi.cli("show l2fib all")
         self.assertRegex(fib, rf"02:00:00:00:02:aa .* {tunnel}")
         self.assertNotIn(far, fib)
@@ -959,14 +1882,34 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(self.stats()["l2_tunnel_adds"], stats["l2_tunnel_adds"])
 
         # what is refused, and said
-        e = self.refused(3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "0", "rmac", far)
+        e = self.refused(
+            3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "0", "rmac", far
+        )
         self.assertIn("0 is not a VNI", e)
         e = self.refused(
-            3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "5000", "rmac", "01:00:5e:00:00:01"
+            3,
+            "nexthop",
+            "234",
+            "vtep",
+            "192.0.2.54",
+            "vni",
+            "5000",
+            "rmac",
+            "01:00:5e:00:00:01",
         )
         self.assertIn("is not the address of the router at the VTEP", e)
         e = self.refused(
-            3, "nexthop", "234", "vtep", "192.0.2.54", "vni", "5000", "rmac", far, "label", "16"
+            3,
+            "nexthop",
+            "234",
+            "vtep",
+            "192.0.2.54",
+            "vni",
+            "5000",
+            "rmac",
+            far,
+            "label",
+            "16",
         )
         self.assertIn("a VXLAN tunnel, and labels, segments or another tunnel", e)
         e = self.refused(3, "vni", "l3", "5002", "5010", "00:00:00:00:00:00")
@@ -996,7 +1939,9 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("src 192.0.2.59 dst 192.0.2.52", tunnels)
         self.assertIn("src 192.0.2.59 dst 192.0.2.53", tunnels)
         self.assertNotIn("src 192.0.2.50 ", tunnels)
-        self.assertRegex(self.vapi.cli("show l2fib all"), r"02:00:00:00:02:aa .* vxlan_tunnel")
+        self.assertRegex(
+            self.vapi.cli("show l2fib all"), r"02:00:00:00:02:aa .* vxlan_tunnel"
+        )
 
         # The VNI which is deleted is set no more, and goes with the last
         # nexthop into it: here, as they become nexthops of another kind.
@@ -1063,7 +2008,9 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "211", instance=a)
         self.ok("ilm", "add", "21100", "211", "pop-l2", "table", "210", instance=a)
         self.ok("ilm", "add", "21101", "211", "pop-l2", "table", "210", instance=a)
-        self.ok("fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=a)
+        self.ok(
+            "fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=a
+        )
         self.ok("slot", "add", "210", "pe", "192.0.2.211", "label", "21200", instance=a)
         self.ok("slot", "add", "210", "pe", "192.0.2.212", "label", "21200", instance=a)
         before = self.stats()
@@ -1075,7 +2022,9 @@ class TestCradle(VppAsfTestCase):
         self.ok("resync", "begin", instance=b)
         self.ok("nexthop", "212", instance=b)
         self.ok("ilm", "add", "21100", "212", "pop-l2", "table", "210", instance=b)
-        self.ok("fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=b)
+        self.ok(
+            "fdb", "add", mac, "210", "pe", "192.0.2.211", "label", "21200", instance=b
+        )
         self.assertEqual(self.stats()["l2_tunnels"], 2)
 
         # the label which was not sent again counts as a route
@@ -1104,8 +2053,12 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("No MPLS tunnels", self.vapi.cli("show mpls tunnel"))
         self.assertNotIn("loop", self.vapi.cli("show interface"))
         self.ok("vtep", "192.0.2.140", instance=a)
-        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a)
-        self.ok("fdb", "add", "02:00:00:00:14:02", "140", "vtep", "192.0.2.142", instance=a)
+        self.ok(
+            "fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a
+        )
+        self.ok(
+            "fdb", "add", "02:00:00:00:14:02", "140", "vtep", "192.0.2.142", instance=a
+        )
         self.ok("slot", "add", "140", "vtep", "192.0.2.141", instance=a)
         self.ok("slot", "add", "140", "vtep", "192.0.2.143", instance=a)
         before = self.stats()
@@ -1115,11 +2068,15 @@ class TestCradle(VppAsfTestCase):
         self.ok("resync", "begin", instance=b)
         self.ok("vni", "set", "140", "140", instance=b)
         self.ok("vtep", "192.0.2.140", instance=b)
-        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=b)
+        self.ok(
+            "fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=b
+        )
         open_ = self.stats()
         self.assertEqual(open_["l2_tunnels"], 3)
         self.assertEqual(open_["l2_tunnel_adds"], before["l2_tunnel_adds"])
-        self.assertRegex(self.l2("VTEP 192.0.2.141:"), r"1 addresses, a slot, flooded to$")
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.141:"), r"1 addresses, a slot, flooded to$"
+        )
 
         # The end. An address which was not sent again counts as a route.
         # Its VTEP goes with it, and so does the one which was only flooded
@@ -1130,7 +2087,9 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["l2_tunnels"], 1)
         self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
         self.assertEqual(after["l2_tunnel_dels"], before["l2_tunnel_dels"] + 2)
-        self.assertRegex(self.l2("VTEP 192.0.2.141:"), r": vxlan_tunnel\d+, 1 addresses$")
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.141:"), r": vxlan_tunnel\d+, 1 addresses$"
+        )
         self.assertIsNone(self.l2("VTEP 192.0.2.142:"))
         self.assertIsNone(self.l2("VTEP 192.0.2.143:"))
         self.assertNotIn("02:00:00:00:14:02", self.vapi.cli("show l2fib all"))
@@ -1138,7 +2097,9 @@ class TestCradle(VppAsfTestCase):
         # A resync which says neither the VNI nor the address of this VTEP
         # again: the address behind the other VTEP is kept, without a tunnel.
         self.ok("resync", "begin", instance=a)
-        self.ok("fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a)
+        self.ok(
+            "fdb", "add", "02:00:00:00:14:01", "140", "vtep", "192.0.2.141", instance=a
+        )
         self.assertIn("removed 0 routes", self.ok("resync", "end", instance=a))
         self.assertNotIn("VTEP source", self.vapi.cli("show cradle l2"))
         self.assertNotIn("VNI 140", self.l2("bridge domain 140:"))
@@ -1150,9 +2111,98 @@ class TestCradle(VppAsfTestCase):
         # and has one again when both are said
         self.ok("vni", "set", "140", "140", instance=a)
         self.ok("vtep", "192.0.2.140", instance=a)
-        self.assertRegex(self.vapi.cli("show l2fib all"), r"02:00:00:00:14:01 .* vxlan_tunnel")
+        self.assertRegex(
+            self.vapi.cli("show l2fib all"), r"02:00:00:00:14:01 .* vxlan_tunnel"
+        )
         self.assertEqual(self.stats()["l2_tunnels"], 1)
         # left for the next client, which begins no resync: it goes then
+
+    def test_x_etree_resync(self):
+        """a resync keeps what was said of leaves again"""
+        a, b = 5081, 5082
+        mac = "02:00:00:00:18:01"
+        self.ok("nexthop", "181", instance=a)
+        self.ok("ilm", "add", "18100", "181", "pop-l2", "table", "180", instance=a)
+        self.ok("etree", "role", "e1", "leaf", instance=a)
+        self.ok("etree", "role", "e2", "leaf", instance=a)
+        self.ok("etree", "leaf-label", "777", instance=a)
+        self.ok("slot", "add", "180", "pe", "192.0.2.181", "label", "20181", instance=a)
+        self.ok(
+            "slot", "add", "180", "pe", "192.0.2.181", "label", "20181", "leaf-label", "888",
+            instance=a,
+        )  # fmt: skip
+        self.ok("slot", "add", "180", "pe", "192.0.2.182", "label", "20182", instance=a)
+        self.ok("etree", "root-only", "192.0.2.182", "20182", "on", instance=a)
+        self.ok("vni", "set", "1810", "181", instance=a)
+        self.ok("vtep", "192.0.2.180", instance=a)
+        self.ok("slot", "add", "181", "vtep", "192.0.2.183", instance=a)
+        self.ok("slot", "add", "181", "vtep", "192.0.2.184", instance=a)
+        self.ok("etree", "remote", "181", "192.0.2.183", "leaf-only", instance=a)
+        self.ok("etree", "remote", "181", "192.0.2.184", "leaf-only", instance=a)
+        self.ok("fdb", "add", mac, "181", "vtep", "192.0.2.183", "leaf", instance=a)
+        before = self.stats()
+        self.assertEqual(before["etree_leaves"], 2)
+        self.assertEqual(before["etree_leaf_only"], 2)
+        self.assertEqual(before["etree_root_only"], 1)
+        self.assertEqual(before["etree_filters"], 1)
+        relays = self.vapi.cli("show cradle relays")
+
+        # everything stays while the next client says what it has
+        self.ok("resync", "begin", instance=b)
+        self.ok("nexthop", "181", instance=b)
+        self.ok("ilm", "add", "18100", "181", "pop-l2", "table", "180", instance=b)
+        self.ok("etree", "role", "e1", "leaf", instance=b)
+        self.ok("etree", "leaf-label", "777", instance=b)
+        self.ok("slot", "add", "180", "pe", "192.0.2.181", "label", "20181", instance=b)
+        self.ok("slot", "add", "180", "pe", "192.0.2.182", "label", "20182", instance=b)
+        self.ok("vni", "set", "1810", "181", instance=b)
+        self.ok("vtep", "192.0.2.180", instance=b)
+        self.ok("slot", "add", "181", "vtep", "192.0.2.183", instance=b)
+        self.ok("slot", "add", "181", "vtep", "192.0.2.184", instance=b)
+        self.ok("etree", "remote", "181", "192.0.2.183", "leaf-only", instance=b)
+        self.ok("fdb", "add", mac, "181", "vtep", "192.0.2.183", "leaf", instance=b)
+        self.assertEqual(self.vapi.cli("show cradle relays"), relays)
+        self.assertEqual(self.stats()["l2_tunnel_adds"], before["l2_tunnel_adds"])
+
+        # The end: what was not said again of leaves is no longer so. The
+        # slot of the leaves is gone, and the other one of that PE gets
+        # every frame.
+        self.ok("resync", "end", instance=b)
+        after = self.stats()
+        self.assertEqual(after["etree_leaves"], 1)
+        self.assertEqual(after["etree_leaf_only"], 1)
+        self.assertEqual(after["etree_root_only"], 0)
+        self.assertEqual(after["etree_filters"], 1)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        show = self.vapi.cli("show cradle l2")
+        self.assertIn("leaf port e1:", show)
+        self.assertNotIn("leaf port e2:", show)
+        self.assertIn("label of the leaves 777", show)
+        self.assertIsNone(self.l2("PE 192.0.2.181 label 20181 and 888, of the leaves:"))
+        self.assertRegex(
+            self.l2("PE 192.0.2.181 label 20181:"), r", a slot, flooded to$"
+        )
+        self.assertRegex(
+            self.l2("PE 192.0.2.182 label 20182:"), r", a slot, flooded to$"
+        )
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.183:"), r"flooded to through cradle-relay\d+$"
+        )
+        self.assertRegex(self.l2("VTEP 192.0.2.184:"), r", a slot, flooded to$")
+        self.assertIn(
+            "under label 777 at cradle-relay", self.vapi.cli("show mpls fib 18100")
+        )
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* cradle-relay")
+        # the relay of the label, the gate of a VTEP and the filter
+        self.assertIn("relays: 3,", self.vapi.cli("show cradle relays"))
+
+        # A client which is another and begins no resync: nothing of the
+        # leaves is left.
+        self.ok("etree", "leaf-label", "0", instance=5083)
+        after = self.stats()
+        for name in ("etree_leaves", "etree_leaf_only", "etree_filters", "l2_tunnels"):
+            self.assertEqual(after[name], 0, name)
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
 
     def test_x_irb_resync(self):
         """a resync keeps the tunnel of an L3 VNI while its nexthops are said again"""
@@ -1160,7 +2210,17 @@ class TestCradle(VppAsfTestCase):
         me, far = "02:00:00:00:16:ff", "02:00:00:00:16:01"
         self.ok("vtep", "192.0.2.160", instance=a)
         self.ok("vni", "l3", "5160", "5161", me, instance=a)
-        self.ok("nexthop", "191", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=a)
+        self.ok(
+            "nexthop",
+            "191",
+            "vtep",
+            "192.0.2.161",
+            "vni",
+            "5160",
+            "rmac",
+            far,
+            instance=a,
+        )
         self.ok(
             "nexthop", "192", "vtep", "192.0.2.162", "vni", "5160", "rmac",
             "02:00:00:00:16:02", instance=a,
@@ -1177,12 +2237,26 @@ class TestCradle(VppAsfTestCase):
         # and the packets of the other side are taken out of it.
         self.ok("resync", "begin", instance=b)
         self.ok("nexthop", "191", "via", "10.255.0.91", instance=b)
-        self.assertRegex(self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 0 nexthops$")
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 0 nexthops$"
+        )
         self.ok("vtep", "192.0.2.160", instance=b)
         self.ok("vni", "l3", "5160", "5161", me, instance=b)
-        self.ok("nexthop", "193", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=b)
+        self.ok(
+            "nexthop",
+            "193",
+            "vtep",
+            "192.0.2.161",
+            "vni",
+            "5160",
+            "rmac",
+            far,
+            instance=b,
+        )
         self.ok("route", "add", "10.191.0.0/24", "193", "table", "5161", instance=b)
-        self.assertRegex(self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 1 nexthops$")
+        self.assertRegex(
+            self.l2("VTEP 192.0.2.161:"), r": vxlan_tunnel\d+, .*, 1 nexthops$"
+        )
         open_ = self.stats()
         self.assertEqual(open_["l2_tunnels"], 2)
         self.assertEqual(open_["l2_tunnel_adds"], before["l2_tunnel_adds"])
@@ -1206,7 +2280,17 @@ class TestCradle(VppAsfTestCase):
         # route into it stays and drops.
         self.ok("resync", "begin", instance=a)
         self.ok("vtep", "192.0.2.160", instance=a)
-        self.ok("nexthop", "193", "vtep", "192.0.2.161", "vni", "5160", "rmac", far, instance=a)
+        self.ok(
+            "nexthop",
+            "193",
+            "vtep",
+            "192.0.2.161",
+            "vni",
+            "5160",
+            "rmac",
+            far,
+            instance=a,
+        )
         self.ok("route", "add", "10.191.0.0/24", "193", "table", "5161", instance=a)
         # (the nexthop which took the id of another is not said again either)
         out = self.ok("resync", "end", instance=a)
@@ -1215,6 +2299,149 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("dpo-drop", self.vapi.cli("show ip fib table 5161 10.191.0.0/24"))
         self.assertEqual(self.stats()["l3_vni_remotes"], 1)
         # left for the next client, which begins no resync: it goes then
+
+    def test_x_es_resync(self):
+        """a resync keeps the segments and their routers which are said again"""
+        a, b = 5071, 5072
+        one, two = "00:11:22:33:44:55:66:77:88:01", "00:11:22:33:44:55:66:77:88:02"
+        mac = "02:00:00:00:17:01"
+        self.ok("vni", "set", "170", "170", instance=a)
+        self.ok("vtep", "192.0.2.170", instance=a)
+        self.ok("es", "set", one, "e1", instance=a)
+        self.ok("es", "role", one, "170", "non-df", instance=a)
+        self.ok("es", "role", one, "171", "non-df", instance=a)
+        self.ok("es", "peers", one, "192.0.2.171", instance=a)
+        self.ok("es", "set", two, "e2", instance=a)
+        self.ok("es", "nhg", one, "170", "vtep", "192.0.2.171", instance=a)
+        self.ok("es", "nhg", two, "170", "vtep", "192.0.2.172", instance=a)
+        self.ok("slot", "add", "170", "pe", "192.0.2.173", "label", "20173", instance=a)
+        self.ok(
+            "slot", "add", "170", "pe", "192.0.2.173", "label", "20173",
+            "esi", one, "esi-label", "88", instance=a,
+        )  # fmt: skip
+        self.ok("fdb", "add", mac, "170", "esi", one, instance=a)
+        self.ok("fdb", "add", "02:00:00:00:17:02", "170", "esi", two, instance=a)
+        before = self.stats()
+        self.assertEqual(before["es_segments"], 2)
+        self.assertEqual(before["es_groups"], 2)
+        self.assertEqual(before["l2_tunnels"], 4)
+        self.assertRegex(
+            self.l2("PE 192.0.2.173 label 20173:"), r"flooded to through cradle"
+        )
+
+        # everything stays while the next client says what it has
+        self.ok("resync", "begin", instance=b)
+        self.ok("vni", "set", "170", "170", instance=b)
+        self.ok("vtep", "192.0.2.170", instance=b)
+        self.ok("es", "set", one, "e1", instance=b)
+        self.ok("es", "role", one, "170", "non-df", instance=b)
+        self.ok("es", "nhg", one, "170", "vtep", "192.0.2.171", instance=b)
+        self.ok("slot", "add", "170", "pe", "192.0.2.173", "label", "20173", instance=b)
+        self.ok("fdb", "add", mac, "170", "esi", one, instance=b)
+        open_ = self.stats()
+        self.assertEqual(open_["es_segments"], 2)
+        self.assertEqual(open_["l2_tunnels"], 4)
+        self.assertEqual(open_["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertRegex(
+            self.vapi.cli("show l2fib all"), r"02:00:00:00:17:02 .* cradle-relay"
+        )
+
+        # The end: the segment which was not said again is gone, with its
+        # routers and the address behind it. Of the other, what was not
+        # said again: the routers of it and one bridge domain where this
+        # router is not the forwarder.
+        out = self.ok("resync", "end", instance=b)
+        self.assertIn("removed 1 routes, 0 nexthops, 0 ports", out)
+        after = self.stats()
+        self.assertEqual(after["es_segments"], 1)
+        self.assertEqual(after["es_groups"], 1)
+        # the slot of the segment was not said again: the one of the PE
+        # which was gets every frame
+        self.assertEqual(after["l2_tunnels"], 2)
+        self.assertRegex(
+            self.l2("PE 192.0.2.173 label 20173:"), r", a slot, flooded to$"
+        )
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertIsNone(self.l2(f"segment {two}:"))
+        self.assertRegex(self.l2(f"segment {one}:"), r": index \d+, ports e1$")
+        show = self.vapi.cli("show cradle l2")
+        self.assertIn("bridge domain 170: not the designated forwarder", show)
+        self.assertNotIn("bridge domain 171: not the designated forwarder", show)
+        fib = self.vapi.cli("show l2fib all")
+        self.assertRegex(fib, rf"{mac} .* cradle-relay")
+        self.assertNotIn("02:00:00:00:17:02", fib)
+        self.assertIn("relays: 1,", self.vapi.cli("show cradle relays"))
+        # left for the next client, which begins no resync: it goes then
+
+    def test_x_srv6_resync(self):
+        """a resync keeps the SIDs of a bridge domain and the relays to the SIDs said again"""
+        a, b = 5091, 5092
+        bd, mac = "190", "02:00:00:00:19:01"
+        dt2m = (
+            "sid",
+            "add",
+            "fc00:19:0:101::/64",
+            "End.DT2M",
+            "table",
+            bd,
+            "arg",
+            "16",
+        )
+        self.ok("sid", "add", "fc00:19:0:100::", "End.DT2U", "table", bd, instance=a)
+        self.ok(*dt2m, instance=a)
+        self.ok("etree", "leaf-arg", "7", instance=a)
+        self.ok("slot", "add", bd, "sid", "fc00:19:2:101::", instance=a)
+        self.ok(
+            "slot", "add", bd, "sid", "fc00:19:2:101::", "leaf-sid", "fc00:19:2:101:9::",
+            instance=a,
+        )  # fmt: skip
+        self.ok("slot", "add", bd, "sid", "fc00:19:3:101::", instance=a)
+        self.ok("fdb", "add", mac, bd, "sid", "fc00:19:2:100::", instance=a)
+        before = self.stats()
+        self.assertEqual(before["sids"], 2)
+        self.assertEqual(before["l2_tunnels"], 4)
+        relays = self.vapi.cli("show cradle relays")
+        sids = self.vapi.cli("show sr localsids")
+
+        # everything stays while the next client says what it has
+        self.ok("resync", "begin", instance=b)
+        self.ok(*dt2m, instance=b)
+        self.ok("etree", "leaf-arg", "7", instance=b)
+        self.ok("slot", "add", bd, "sid", "fc00:19:2:101::", instance=b)
+        self.ok("fdb", "add", mac, bd, "sid", "fc00:19:2:100::", instance=b)
+        self.assertEqual(self.vapi.cli("show cradle relays"), relays)
+        self.assertEqual(self.vapi.cli("show sr localsids"), sids)
+        self.assertEqual(self.stats()["l2_tunnel_adds"], before["l2_tunnel_adds"])
+
+        # The end: the SID and the slots which were not said again are gone.
+        # The slot which was said again gets every frame, that of the leaves
+        # being gone, and nothing was made anew.
+        self.ok("resync", "end", instance=b)
+        after = self.stats()
+        self.assertEqual(after["sids"], 1)
+        self.assertEqual(after["l2_tunnels"], 2)
+        self.assertEqual(after["l2_tunnel_adds"], before["l2_tunnel_adds"])
+        self.assertRegex(self.l2(f"bridge domain {bd}:"), r"1 SIDs at cradle-relay\d+$")
+        self.assertNotIn("fc00:19:0:100::", self.vapi.cli("show sr localsids"))
+        self.assertIn("fc00:19:0:101::/64", self.vapi.cli("show sr localsids"))
+        self.assertIsNone(self.l2("SID fc00:19:2:101::, of the leaves:"))
+        self.assertIsNone(self.l2("SID fc00:19:3:101:::"))
+        self.assertRegex(self.l2("SID fc00:19:2:101:::"), r", a slot, flooded to$")
+        self.assertRegex(
+            self.l2("SID fc00:19:2:100:::"), r": cradle-relay\d+, 1 addresses$"
+        )
+        self.assertRegex(self.vapi.cli("show l2fib all"), rf"{mac} .* cradle-relay")
+        self.assertIn("argument of the leaves 7", self.vapi.cli("show cradle l2"))
+        # where the SIDs come in, and the two which are sent to
+        self.assertIn("relays: 3,", self.vapi.cli("show cradle relays"))
+
+        # A client which is another and begins no resync: nothing is left.
+        self.ok("etree", "leaf-arg", "0", instance=5093)
+        after = self.stats()
+        for name in ("sids", "bridge_domains", "l2_remotes", "l2_tunnels", "fdb"):
+            self.assertEqual(after[name], 0, name)
+        self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
+        self.assertNotIn("fc00:19:", self.vapi.cli("show sr localsids"))
 
     def test_y_resync(self):
         """a client keeps what the last one left, and ends with what it sent"""
