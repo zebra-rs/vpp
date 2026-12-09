@@ -135,10 +135,9 @@ bd_is_valid (l2_bridge_domain_t * bd_config)
 /* Init bridge domain if not done already */
 void bd_validate (l2_bridge_domain_t * bd_config);
 
-void
-bd_add_member (l2_bridge_domain_t * bd_config, l2_flood_member_t * member);
+__clib_export void bd_add_member (l2_bridge_domain_t *bd_config, l2_flood_member_t *member);
 
-u32 bd_remove_member (l2_bridge_domain_t * bd_config, u32 sw_if_index);
+__clib_export u32 bd_remove_member (l2_bridge_domain_t *bd_config, u32 sw_if_index);
 
 typedef enum bd_flags_t_
 {
@@ -155,7 +154,7 @@ u32 bd_set_flags (vlib_main_t * vm, u32 bd_index, bd_flags_t flags,
 		  u32 enable);
 void bd_set_mac_age (vlib_main_t * vm, u32 bd_index, u8 age);
 void bd_set_learn_limit (vlib_main_t *vm, u32 bd_index, u32 learn_limit);
-int bd_add_del (l2_bridge_domain_add_del_args_t * args);
+__clib_export int bd_add_del (l2_bridge_domain_add_del_args_t *args);
 u32 bd_get_unused_id (void);
 /**
  * \brief Get a bridge domain.
