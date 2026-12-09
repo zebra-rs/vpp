@@ -77,6 +77,16 @@ typedef enum
   CRADLE_OP_ADD_XCONNECT,
   CRADLE_OP_DEL_XCONNECT,
   CRADLE_OP_WATCH_FDB,
+  CRADLE_OP_SET_ES,
+  CRADLE_OP_DEL_ES,
+  CRADLE_OP_SET_ES_ROLE,
+  CRADLE_OP_SET_ES_PEERS,
+  CRADLE_OP_SET_ES_NHG,
+  CRADLE_OP_SET_ETREE_ROLE,
+  CRADLE_OP_SET_ETREE_LEAF_LABEL,
+  CRADLE_OP_SET_ETREE_LEAF_ARG,
+  CRADLE_OP_SET_ETREE_REMOTE,
+  CRADLE_OP_SET_ETREE_ROOT_ONLY,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -178,18 +188,24 @@ typedef struct
 #define CRADLE_FDB_F_REMOTE (1 << 1) /* behind another router */
 #define CRADLE_FDB_F_VXLAN  (1 << 2) /* which is a VTEP */
 #define CRADLE_FDB_F_MPLS   (1 << 3) /* which is a PE, with its label */
+#define CRADLE_FDB_F_ES	    (1 << 4) /* behind the routers of an Ethernet segment */
 #define CRADLE_FDB_F_STATIC (1 << 5) /* on a port, as the client said */
+#define CRADLE_FDB_F_LEAF   (1 << 6) /* of a leaf of an E-Tree on its router */
+
+/* the identifier of an Ethernet segment */
+#define CRADLE_ESI_LEN 10
 
 /* Where the frames of a bridge domain go which leave this router: a VTEP,
-   under the VNI of the bridge domain, or a PE with the label it gave. */
+   under the VNI of the bridge domain, or a PE with the label it gave. An
+   address may also be behind an Ethernet segment: behind each of the routers
+   which SetEsNhg names for the segment. */
 #define CRADLE_L2_REMOTE_VTEP 1
 #define CRADLE_L2_REMOTE_PE   2
-#define CRADLE_L2_REMOTE_SID  3 /* an SRv6 SID, which VPP does not do */
+#define CRADLE_L2_REMOTE_SID  3 /* an SRv6 SID of a router: its End.DT2U or End.DT2M */
+#define CRADLE_L2_REMOTE_ES   4
 
 /* What the client asked for with an address or a slot and VPP does not do:
    the call is refused, with a status which says so. */
-#define CRADLE_L2_ASKS_ESI     (1 << 0) /* an Ethernet segment */
-#define CRADLE_L2_ASKS_ETREE   (1 << 1)
 #define CRADLE_L2_ASKS_NEXTHOP (1 << 2) /* the nexthop to reach the remote by */
 
 typedef struct
@@ -197,7 +213,20 @@ typedef struct
   uint8_t kind; /* CRADLE_L2_REMOTE_* */
   uint8_t asks; /* CRADLE_L2_ASKS_* */
   cradle_ip_t addr;
-  uint32_t label; /* of CRADLE_L2_REMOTE_PE */
+  uint32_t label;	       /* of CRADLE_L2_REMOTE_PE */
+  uint8_t esi[CRADLE_ESI_LEN]; /* of CRADLE_L2_REMOTE_ES, or of a slot with has_esi */
+  /* A slot to a PE for the frames of one Ethernet segment alone, which go
+     with label2 under the label: the one the PE gave for the segment. */
+  uint8_t has_esi;
+  /* A slot to a PE for the frames of the leaves of an E-Tree alone, which
+     go with label2 under the label: the one the PE gave for its leaves. */
+  uint8_t has_leaf;
+  uint32_t label2;
+  /* The same to a SID: the frames of the leaves go to leaf_sid, the SID
+     with what the router gave for its leaves as the argument. */
+  cradle_ip_t leaf_sid;
+  /* an address: it is of a leaf on the router it is behind */
+  uint8_t is_leaf;
 } cradle_l2_remote_addr_t;
 
 /* FdbEvent.event */
@@ -457,7 +486,9 @@ typedef struct cradle_req
       uint32_t local_vni;
       uint32_t local_label;
       uint32_t vid;
+      /* of a cross-connect to a SID: the SID the frames come back to */
       uint8_t has_local_sid;
+      cradle_ip_t local_sid;
     } add_xconnect;
 
     struct
@@ -487,6 +518,73 @@ typedef struct cradle_req
       uint32_t n_events;
       uint32_t n_alloc;
     } watch_fdb;
+
+    struct
+    {
+      uint8_t esi[CRADLE_ESI_LEN];
+      uint32_t esi_label;
+      const char (*ports)[CRADLE_IFNAME_LEN]; /* of the gRPC side */
+      uint32_t n_ports;
+    } set_es;
+
+    struct
+    {
+      uint8_t esi[CRADLE_ESI_LEN];
+    } del_es;
+
+    struct
+    {
+      uint8_t esi[CRADLE_ESI_LEN];
+      uint32_t bd;
+      uint8_t is_df;
+      uint8_t is_single_active;
+    } set_es_role;
+
+    struct
+    {
+      uint8_t esi[CRADLE_ESI_LEN];
+      const cradle_ip_t *vteps; /* of the gRPC side */
+      uint32_t n_vteps;
+    } set_es_peers;
+
+    struct
+    {
+      uint8_t esi[CRADLE_ESI_LEN];
+      uint32_t bd;
+      const cradle_l2_remote_addr_t *members; /* of the gRPC side */
+      uint32_t n_members;
+      uint8_t is_single_active;
+    } set_es_nhg;
+
+    struct
+    {
+      char port[CRADLE_IFNAME_LEN];
+      uint8_t is_leaf;
+    } set_etree_role;
+
+    struct
+    {
+      uint32_t label; /* 0 for none */
+    } set_etree_leaf_label;
+
+    struct
+    {
+      uint32_t arg; /* 0 for none */
+    } set_etree_leaf_arg;
+
+    struct
+    {
+      uint32_t bd;
+      cradle_ip_t addr;
+      uint8_t is_leaf_only;
+    } set_etree_remote;
+
+    struct
+    {
+      cradle_ip_t addr;
+      uint32_t label;
+      uint8_t is_root_only;
+    } set_etree_root_only;
 
     struct
     {

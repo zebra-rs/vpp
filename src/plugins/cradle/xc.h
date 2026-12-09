@@ -21,7 +21,7 @@ typedef struct
   /* What is connected: the port, or its sub-interface of the VLAN, which
      is ~0 while there is none. */
   u32 sw_if_index;
-  /* the other end: a VTEP or a PE, CRADLE_L2_REMOTE_* */
+  /* the other end: a VTEP, a PE or a SID, CRADLE_L2_REMOTE_* */
   ip46_address_t addr;
   u32 remote_id; /* the VNI or the label the frames are sent under */
   u32 local_id;	 /* the one they come in under, 0 if none was said */
@@ -32,11 +32,17 @@ typedef struct
   u32 tx_sw_if_index;
   u32 rx_sw_if_index;
   ip46_address_t tunnel_src; /* which the VXLAN tunnels were made with */
+  /* To a SID: the SID the frames come back to, if one was said, and the
+     relay which stands for the other end, which tx_sw_if_index is of. */
+  ip6_address_t local_sid;
+  u32 relay;
   u16 epoch;
   u8 kind;
   u8 is_ip6;
   u8 owns_sub;	/* the sub-interface was made for the cross-connect */
   u8 has_label; /* the label is in the MPLS FIB */
+  u8 has_local_sid;
+  u8 has_sid; /* the SID is one of VPP */
   u8 has_failed;
 } cradle_xc_t;
 
@@ -67,6 +73,8 @@ void cradle_xc_label_release (vlib_main_t *vm, u32 label);
 /* This VTEP has another address of the family, or none: the tunnels which
    are made of it are made again, or go until VPP can make them. */
 void cradle_xc_source_changed (vlib_main_t *vm, int is_ip6);
+/* The address the packets to a SID are sent from has changed. */
+void cradle_xc_srv6_source_changed (vlib_main_t *vm);
 
 int cradle_xc_is_empty (void);
 void cradle_xc_flush (vlib_main_t *vm);

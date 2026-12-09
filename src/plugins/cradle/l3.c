@@ -1229,9 +1229,10 @@ cradle_l3_del_route (vlib_main_t *vm, cradle_req_t *r)
  *    the last label, and the packet under it is looked up in that table.
  *
  *  - The action is to pop into a bridge domain: the label of an EVPN
- *    instance. One entry, for the last label. What is under it is a frame,
- *    which comes in at the interface the bridge domain has for that, see
- *    cradle_l2_label_join(), and is bridged from there.
+ *    instance. What is under it is a frame, which comes in at the interface
+ *    the bridge domain has for that, see cradle_l2_label_join(), and is
+ *    bridged from there. Both entries: a second label says more of where
+ *    the frame is from, see mpls_dpo.h.
  *
  * A packet which is looked up may be of either family, see mpls_dpo.h.
  */
@@ -1353,6 +1354,8 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
       new.kind = CRADLE_ILM_BRIDGE;
       new.bd_id = r->add_ilm.table_id;
       new.payload = DPO_PROTO_ETHERNET;
+      /* a second label says more of where the frame is from */
+      new.has_neos = 1;
     }
   else if (new.action == CRADLE_MPLS_OP_POP_L3)
     {
@@ -1442,6 +1445,16 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
       l3_ilm_prefix (&new, MPLS_EOS, &pfx);
       fib_table_entry_update (lm->mpls_fib_index, &pfx, lm->fib_src, FIB_ENTRY_FLAG_NONE,
 			      lm->paths);
+
+      {
+	dpo_id_t dpo = DPO_INVALID;
+
+	cradle_mpls_l2_dpo_set (vm, cradle_l2_bd_find (new.bd_id)->bd_index, &dpo);
+	l3_ilm_prefix (&new, MPLS_NON_EOS, &pfx);
+	fib_table_entry_special_dpo_update (lm->mpls_fib_index, &pfx, lm->fib_src,
+					    FIB_ENTRY_FLAG_EXCLUSIVE, &dpo);
+	dpo_reset (&dpo);
+      }
     }
   else
     {

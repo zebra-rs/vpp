@@ -47,10 +47,23 @@ usage ()
     "vni l3 <vni> <table> <mac>               an L3 VNI\n"
     "vtep <address>                           SetVtepSource\n"
     "fdb add <mac> <bd> vtep|pe|sid <address> [label <n>] [esi <esi>] [leaf] [nexthop <id>]\n"
+    "fdb add <mac> <bd> esi <esi>             behind the routers of an Ethernet segment\n"
     "fdb local <mac> <bd> <port>\n"
     "fdb del <mac> <bd>\n"
     "fdb flush [port <name>] [bd <bd>]        what was learned is forgotten\n"
-    "slot add|del <bd> vtep|pe|sid <address> [label <n>] [esi <esi>]\n"
+    "slot add|del <bd> vtep|pe|sid <address> [label <n>] [esi <esi> [esi-label <n>]]\n"
+    "         [leaf-label <n>] [leaf-sid <sid>] for a segment, or for the leaves of an E-Tree\n"
+    "es set <esi> [label <n>] [<port>]...     SetEthernetSegment\n"
+    "es del <esi>\n"
+    "es role <esi> <bd> df|non-df [single-active]\n"
+    "es peers <esi> [<address>]...            the other routers of the segment\n"
+    "es nhg <esi> <bd> [single-active] [vtep|sid <address> | pe <address> <label>]...\n"
+    "                                         the routers of a segment an address is behind\n"
+    "etree role <port> leaf|root              E-Tree: what a port is\n"
+    "etree leaf-label <n>                     the label of the leaves of this router, 0 for none\n"
+    "etree leaf-arg <n>                       the same as the argument of a SID\n"
+    "etree remote <bd> <address> leaf-only|mixed\n"
+    "etree root-only <address> <label> on|off the router gets nothing of a leaf\n"
     "xc add <port> vtep <address> vni <n> | pe <address> label <n> | sid <address>\n"
     "       [local <vni, label or SID>] [vid <n>]\n"
     "xc del <port> [vid <n>]                  a cross-connect, of the port and one other PE\n"
@@ -66,7 +79,7 @@ usage ()
     "ilm add <label> <id> swap|pop|pop-l3|pop-l2 [table <id>] [uniform]\n"
     "ilm del <label>                          an incoming label, by the nexthop <id>\n"
     "sid add <address>[/<len>] <behavior> [table <id>] [ifindex <n>] [nh6 <address>]\n"
-    "           [nexthop <id>] [block <bits>] [psp] [usp] [usd]\n"
+    "           [nexthop <id>] [block <bits>] [arg <bits>] [psp] [usp] [usd]\n"
     "sid del <address>[/<len>]                a local SID; <behavior> is a name as the dump\n"
     "                                         prints it, End.DT46 or uN, or its number\n"
     "source <address>                         SetSrv6EncapSource\n"
@@ -369,7 +382,9 @@ fdb (Cradle::Stub *stub, const std::vector<std::string> &args)
 
       req.set_mac (args[1]);
       req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
-      if (!set_remote (args, 3, &req, true))
+      if (args[3] == "esi")
+	req.set_esi (args[4]);
+      else if (!set_remote (args, 3, &req, true))
 	return usage ();
       for (size_t i = 5; i < args.size (); i++)
 	{
@@ -433,14 +448,178 @@ slot (Cradle::Stub *stub, const std::vector<std::string> &args)
   if (args.size () < 4 || (args[0] != "add" && args[0] != "del"))
     return usage ();
 
+  /* the label of the segment and the one of the leaves are of a slot alone */
+  std::vector<std::string> rest;
+  for (size_t i = 0; i < args.size (); i++)
+    {
+      if (args[i] == "esi-label" && i + 1 < args.size ())
+	req.set_esi_label (strtoul (args[++i].c_str (), nullptr, 0));
+      else if (args[i] == "leaf-label" && i + 1 < args.size ())
+	req.set_etree_leaf_label (strtoul (args[++i].c_str (), nullptr, 0));
+      else if (args[i] == "leaf-sid" && i + 1 < args.size ())
+	req.set_etree_leaf_sid (args[++i]);
+      else
+	rest.push_back (args[i]);
+    }
+
   req.set_bd (strtoul (args[1].c_str (), nullptr, 0));
-  if (!set_remote (args, 2, &req, false))
+  if (!set_remote (rest, 2, &req, false))
     return usage ();
 
   set_deadline (&ctx);
   if (args[0] == "add")
     return report ("AddReplSlot", stub->AddReplSlot (&ctx, req, &reply));
   return report ("DelReplSlot", stub->DelReplSlot (&ctx, req, &reply));
+}
+
+static int
+etree (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () == 3 && args[0] == "role" && (args[2] == "leaf" || args[2] == "root"))
+    {
+      cradle::v1::EtreeRole req;
+
+      req.set_port (args[1]);
+      req.set_leaf (args[2] == "leaf");
+      return report ("SetEtreeRole", stub->SetEtreeRole (&ctx, req, &reply));
+    }
+
+  if (args.size () == 2 && args[0] == "leaf-arg")
+    {
+      cradle::v1::EtreeLeafArg req;
+
+      req.set_arg (strtoul (args[1].c_str (), nullptr, 0));
+      return report ("SetEtreeLeafArg", stub->SetEtreeLeafArg (&ctx, req, &reply));
+    }
+
+  if (args.size () == 2 && args[0] == "leaf-label")
+    {
+      cradle::v1::EtreeLeafLabel req;
+
+      req.set_label (strtoul (args[1].c_str (), nullptr, 0));
+      return report ("SetEtreeLeafLabel", stub->SetEtreeLeafLabel (&ctx, req, &reply));
+    }
+
+  if (args.size () == 4 && args[0] == "remote" && (args[3] == "leaf-only" || args[3] == "mixed"))
+    {
+      cradle::v1::EtreeRemote req;
+
+      req.set_bd (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_remote (args[2]);
+      req.set_leaf_only (args[3] == "leaf-only");
+      return report ("SetEtreeRemote", stub->SetEtreeRemote (&ctx, req, &reply));
+    }
+
+  if (args.size () == 4 && args[0] == "root-only" && (args[3] == "on" || args[3] == "off"))
+    {
+      cradle::v1::EtreeRootOnly req;
+
+      req.set_remote (args[1]);
+      req.set_label (strtoul (args[2].c_str (), nullptr, 0));
+      req.set_root_only (args[3] == "on");
+      return report ("SetEtreeRootOnly", stub->SetEtreeRootOnly (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+static int
+es (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () >= 2 && args[0] == "set")
+    {
+      cradle::v1::EthernetSegment req;
+      size_t i = 2;
+
+      req.set_esi (args[1]);
+      if (i + 1 < args.size () && args[i] == "label")
+	{
+	  req.set_esi_label (strtoul (args[i + 1].c_str (), nullptr, 0));
+	  i += 2;
+	}
+      for (; i < args.size (); i++)
+	req.add_ports (args[i]);
+      return report ("SetEthernetSegment", stub->SetEthernetSegment (&ctx, req, &reply));
+    }
+
+  if (args.size () == 2 && args[0] == "del")
+    {
+      cradle::v1::EthernetSegmentDel req;
+
+      req.set_esi (args[1]);
+      return report ("DelEthernetSegment", stub->DelEthernetSegment (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 4 && args[0] == "role" && (args[3] == "df" || args[3] == "non-df"))
+    {
+      cradle::v1::EsRole req;
+
+      req.set_esi (args[1]);
+      req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
+      req.set_df (args[3] == "df");
+      if (args.size () == 5 && args[4] == "single-active")
+	req.set_single_active (true);
+      else if (args.size () != 4)
+	return usage ();
+      return report ("SetEsRole", stub->SetEsRole (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 2 && args[0] == "peers")
+    {
+      cradle::v1::EsPeers req;
+
+      req.set_esi (args[1]);
+      for (size_t i = 2; i < args.size (); i++)
+	req.add_vteps (args[i]);
+      return report ("SetEsPeers", stub->SetEsPeers (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 3 && args[0] == "nhg")
+    {
+      cradle::v1::EsNhg req;
+      size_t i = 3;
+
+      req.set_esi (args[1]);
+      req.set_bd (strtoul (args[2].c_str (), nullptr, 0));
+      if (i < args.size () && args[i] == "single-active")
+	{
+	  req.set_single_active (true);
+	  i++;
+	}
+      while (i + 1 < args.size ())
+	{
+	  cradle::v1::EsNhgMember *m = req.add_members ();
+
+	  if (args[i] == "vtep")
+	    m->set_remote_vtep (args[i + 1]);
+	  else if (args[i] == "sid")
+	    m->set_remote_sid (args[i + 1]);
+	  else if (args[i] == "pe" && i + 2 < args.size ())
+	    {
+	      m->set_remote_pe (args[i + 1]);
+	      m->set_remote_label (strtoul (args[i + 2].c_str (), nullptr, 0));
+	      i++;
+	    }
+	  else
+	    return usage ();
+	  i += 2;
+	}
+      if (i != args.size ())
+	return usage ();
+      return report ("SetEsNhg", stub->SetEsNhg (&ctx, req, &reply));
+    }
+
+  return usage ();
 }
 
 /* What comes back under `local` is of the kind of the remote: a VNI from a
@@ -678,6 +857,8 @@ sid (Cradle::Stub *stub, const std::vector<std::string> &args)
 	    req.set_nexthop_id (strtoul (value.c_str (), nullptr, 0));
 	  else if (args[i] == "block")
 	    req.set_lb_bits (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "arg")
+	    req.set_arg_bits (strtoul (value.c_str (), nullptr, 0));
 	  else
 	    return usage ();
 	  i++;
@@ -1265,6 +1446,10 @@ main (int argc, char **argv)
     return fdb (stub.get (), args);
   if (command == "slot")
     return slot (stub.get (), args);
+  if (command == "es")
+    return es (stub.get (), args);
+  if (command == "etree")
+    return etree (stub.get (), args);
   if (command == "xc")
     return xc (stub.get (), args);
   if (command == "watch")

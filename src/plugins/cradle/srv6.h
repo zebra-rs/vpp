@@ -28,6 +28,10 @@ typedef struct
   u32 sw_if_index;
   u8 has_nh;	/* the client named the neighbour, not a nexthop */
   u8 has_table; /* the behaviour looks up in table_id */
+  u8 has_bd;	/* table_id is a bridge domain, which the SID is one of */
+  u8 is_xc;	/* the SID of a cross-connect, which made it: sw_if_index is where
+		   its frames come in */
+  u8 arg_bits;	/* of a SID of a bridge domain: the argument behind the SID */
   u16 epoch;
 } cradle_sid_t;
 
@@ -39,6 +43,20 @@ typedef struct
   u32 fib_index[FIB_PROTOCOL_IP_MAX];
 } cradle_srv6_dt46_t;
 
+/* What a SID of a bridge domain has, End.DT2U and End.DT2M: where the
+   frames which are sent to it come in. The plugin_mem of the SID, as
+   above. The SID of a cross-connect, End.DX2 and End.DX2V, has the same
+   and no bridge domain: its frames come in at the interface which is
+   connected to the port. */
+typedef struct
+{
+  u32 bd_id; /* ~0: of a cross-connect */
+  u32 bd_index;
+  u32 sw_if_index;
+  u32 port_sw_if_index; /* of a cross-connect: what is connected, to be shown */
+  u8 arg_bits;
+} cradle_srv6_dt2_t;
+
 typedef struct
 {
   cradle_sid_t *sids; /* pool */
@@ -48,6 +66,10 @@ typedef struct
      number VPP gave it. */
   dpo_type_t dt46_dpo_type;
   u16 dt46_behavior;
+
+  /* End.DT2U and End.DT2M, the same */
+  dpo_type_t dt2_dpo_type;
+  u16 dt2_behavior;
 
   /* The address a packet which is given segments is sent from. Without one
      it is the one of VPP, "set sr encaps source". */
@@ -76,11 +98,24 @@ typedef struct
 
 extern cradle_srv6_main_t cradle_srv6_main;
 extern vlib_node_registration_t cradle_srv6_end_dt46_node;
+extern vlib_node_registration_t cradle_srv6_end_dt2_node;
 
 /* The calls. Each sets the status of the request. */
 void cradle_srv6_add_local_sid (vlib_main_t *vm, cradle_req_t *r);
 void cradle_srv6_del_local_sid (vlib_main_t *vm, cradle_req_t *r);
 void cradle_srv6_set_encap_source (vlib_main_t *vm, cradle_req_t *r);
+
+/* The address the packets of this router to a SID are sent from. */
+void cradle_srv6_encap_source (ip6_address_t *addr);
+
+/* The SID of a cross-connect: what is sent to it is a frame which comes in
+   at sw_if_index, the interface the port is connected to. A SID a client
+   set with the address before is replaced, as one it sets again is. 0, or
+   -1 with what is wrong. */
+int cradle_srv6_xc_sid_add (vlib_main_t *vm, const ip6_address_t *addr, u32 sw_if_index,
+			    u32 port_sw_if_index, int is_vlan, l3_err_t *e);
+/* The SID goes, if it is still the one of that interface. */
+void cradle_srv6_xc_sid_del (vlib_main_t *vm, const ip6_address_t *addr, u32 sw_if_index);
 
 /* The segments of a nexthop, n of them, 0 for none: its SR policy is made,
    changed or removed. 0, or -1 with the error set; the nexthop then has the

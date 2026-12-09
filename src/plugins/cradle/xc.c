@@ -23,21 +23,30 @@
  *    label this PE said is an entry of the MPLS FIB which gives the frame
  *    under it to that tunnel as one which came in there, and so to the port.
  *
+ *  - To a SID there is no tunnel of VPP. The port is connected to a relay
+ *    of the plugin, see relay.h, which is of no bridge domain and puts each
+ *    frame in an IPv6 packet to the SID, as the relay of a SID of a bridge
+ *    domain does. The SID this PE said, End.DX2, is a SID of the plugin
+ *    which gives the frame in a packet to it to that relay as one which
+ *    came in there, and so to the port: see srv6.c. It is made and goes
+ *    with the cross-connect; AddLocalSid does not make one.
+ *
  * A cross-connect of one VLAN of a port is the same with a sub-interface of
  * the port, which VPP gives the frames with that tag, and which is made for
- * it. The tag stays on the frame, both ways. Each such service has a VNI or
- * a label of its own, so nothing has to be told apart by the tag where the
- * frames come back: the table the contract names for that is not needed.
+ * it. The tag stays on the frame, both ways. Each such service has a VNI, a
+ * label or a SID of its own, so nothing has to be told apart by the tag
+ * where the frames come back: the table the contract names for that, the
+ * one of End.DX2V, is not needed.
  *
  * As with the remotes of a bridge domain, a cross-connect is kept as the
  * client said it, and what VPP has of it is made when it can be: a VXLAN
  * tunnel needs the address of this VTEP.
- *
- * A cross-connect to a SID is refused.
  */
 
 #include <cradle/cradle.h>
 #include <cradle/l2.h>
+#include <cradle/relay.h>
+#include <cradle/srv6.h>
 #include <cradle/xc.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/fib/fib_table.h>
@@ -115,6 +124,9 @@ format_xc_remote (u8 *s, va_list *args)
 {
   const cradle_xc_t *xc = va_arg (*args, cradle_xc_t *);
   int is_vtep = xc->kind == CRADLE_L2_REMOTE_VTEP;
+
+  if (xc->kind == CRADLE_L2_REMOTE_SID)
+    return format (s, "SID %U", format_ip6_address, &xc->addr.ip6);
 
   return format (s, "%s %U %s %u", is_vtep ? "VTEP" : "PE", format_ip46_address, &xc->addr,
 		 xc->is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4, is_vtep ? "VNI" : "label",
@@ -260,7 +272,15 @@ xc_unrealize (vlib_main_t *vm, cradle_xc_t *xc)
 
       xc_label_remove (xc);
 
-      if (xc->kind == CRADLE_L2_REMOTE_PE)
+      if (xc->kind == CRADLE_L2_REMOTE_SID)
+	{
+	  if (xc->has_sid)
+	    cradle_srv6_xc_sid_del (vm, &xc->local_sid, xc->tx_sw_if_index);
+	  xc->has_sid = 0;
+	  cradle_relay_del (vm, xc->relay);
+	  xc->relay = ~0;
+	}
+      else if (xc->kind == CRADLE_L2_REMOTE_PE)
 	cradle_l2_mpls_tunnel_del (vm, xc->tx_sw_if_index);
       else
 	{
@@ -272,6 +292,20 @@ xc_unrealize (vlib_main_t *vm, cradle_xc_t *xc)
     }
 
   xc_sub_put (vm, xc);
+}
+
+/* The header of the packets to the SID. */
+static void
+xc_encap_set (vlib_main_t *vm, cradle_xc_t *xc)
+{
+  cradle_relay_t *r;
+
+  cradle_relay_change_begin (vm);
+  r = cradle_relay_get (xc->relay);
+  r->has_encap = 1;
+  cradle_srv6_encap_source (&r->encap_src);
+  r->encap_dst = xc->addr.ip6;
+  cradle_relay_change_end (vm);
 }
 
 /* Makes the tunnels and connects them, if VPP has what they are made of. */
@@ -294,11 +328,19 @@ xc_realize (vlib_main_t *vm, cradle_xc_t *xc)
       return;
     }
 
-  if (xc->kind == CRADLE_L2_REMOTE_PE)
+  if (xc->kind == CRADLE_L2_REMOTE_SID)
+    {
+      if ((rv = cradle_relay_add (vm, ~0 /* no bd */, 0, 0, &xc->relay)) == 0)
+	{
+	  xc_encap_set (vm, xc);
+	  tx = cradle_relay_get (xc->relay)->sw_if_index;
+	}
+    }
+  else if (xc->kind == CRADLE_L2_REMOTE_PE)
     {
       cradle_l3_mpls_start (vm);
-      rv = cradle_l2_mpls_tunnel_add (vm, &xc->addr, xc->is_ip6, xc->remote_id, ~0 /* no bd */, 0,
-				      &tx);
+      rv = cradle_l2_mpls_tunnel_add (vm, &xc->addr, xc->is_ip6, xc->remote_id, 0, ~0 /* no bd */,
+				      0, &tx);
     }
   else
     {
@@ -334,7 +376,8 @@ xc_realize (vlib_main_t *vm, cradle_xc_t *xc)
   rv = xc_connect (vm, xc->sw_if_index, tx);
   if (rv == 0)
     rv = xc_connect (vm, tx, xc->sw_if_index);
-  if (rv == 0 && (rx != ~0 || xc->local_id == 0))
+  /* nothing comes in at a relay but what a SID gives it */
+  if (rv == 0 && xc->kind != CRADLE_L2_REMOTE_SID && (rx != ~0 || xc->local_id == 0))
     l2input_intf_bitmap_enable (tx, L2INPUT_FEAT_XCONNECT, 0);
   if (rv == 0 && rx != ~0)
     rv = xc_connect (vm, rx, xc->sw_if_index);
@@ -366,6 +409,21 @@ xc_realize (vlib_main_t *vm, cradle_xc_t *xc)
       vec_free (paths);
       xc->has_label = 1;
     }
+
+  if (xc->kind == CRADLE_L2_REMOTE_SID && xc->has_local_sid)
+    {
+      l3_err_t e;
+
+      if (cradle_srv6_xc_sid_add (vm, &xc->local_sid, tx, xc->sw_if_index, xc->vid != 0, &e) < 0)
+	{
+	  log_err ("cross-connect of %v: SID %U: %s", xc->port, format_ip6_address, &xc->local_sid,
+		   e.msg);
+	  xc_unrealize (vm, xc);
+	  xc->has_failed = 1;
+	  return;
+	}
+      xc->has_sid = 1;
+    }
 }
 
 static void
@@ -385,26 +443,46 @@ xc_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   cradle_xc_main_t *xm = &cradle_xc_main;
   const cradle_l2_remote_addr_t *ra = &r->add_xconnect.remote;
   int is_vtep = ra->kind == CRADLE_L2_REMOTE_VTEP;
+  int is_sid = ra->kind == CRADLE_L2_REMOTE_SID;
+  int has_local_sid = r->add_xconnect.has_local_sid;
   u32 remote_id = is_vtep ? r->add_xconnect.remote_vni : ra->label;
   u32 local_id = is_vtep ? r->add_xconnect.local_vni : r->add_xconnect.local_label;
   u32 vid = r->add_xconnect.vid;
+  ip6_address_t local_sid = {};
   ip46_address_t addr;
   lcp_itf_pair_t *lip;
   cradle_xc_t *xc;
   u32 sw_if_index;
 
-  if (ra->kind == CRADLE_L2_REMOTE_SID || r->add_xconnect.has_local_sid)
-    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED, "EVPN over SRv6 is not implemented by VPP");
   if (vid > 4094)
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%u is not a VLAN", vid);
 
   l3_mk_addr (&ra->addr, &addr);
+  if (is_sid && !ra->addr.is_ip6)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "a SID is an IPv6 address");
   if (ip46_address_is_zero (&addr) || ip46_address_is_multicast (&addr))
-    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U is not the address of a %s",
-		    format_ip46_address, &addr, ra->addr.is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4,
-		    is_vtep ? "VTEP" : "PE");
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U is not %s", format_ip46_address, &addr,
+		    ra->addr.is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4,
+		    is_sid  ? "a SID" :
+		    is_vtep ? "the address of a VTEP" :
+			      "the address of a PE");
+  if (has_local_sid && !is_sid)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "a SID to come back to is of a cross-connect to a SID");
 
-  if (is_vtep)
+  if (is_sid)
+    {
+      /* a SID is all there is: no VNI and no label, either way */
+      remote_id = local_id = 0;
+      if (has_local_sid)
+	{
+	  clib_memcpy (&local_sid, r->add_xconnect.local_sid.addr, sizeof (local_sid));
+	  if (ip6_address_is_zero (&local_sid) || ip6_address_is_multicast (&local_sid))
+	    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U is not a SID",
+			    format_ip6_address, &local_sid);
+	}
+    }
+  else if (is_vtep)
     {
       if (remote_id == 0 || remote_id > 0xffffff || local_id > 0xffffff)
 	return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%u is not a VNI",
@@ -436,7 +514,8 @@ xc_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   /* the same one again */
   if (xc && xc->kind == ra->kind && xc->is_ip6 == ra->addr.is_ip6 &&
       ip46_address_is_equal (&xc->addr, &addr) && xc->remote_id == remote_id &&
-      xc->local_id == local_id)
+      xc->local_id == local_id && xc->has_local_sid == has_local_sid &&
+      ip6_address_is_equal (&xc->local_sid, &local_sid) && !(is_sid && xc->has_failed))
     {
       xc->epoch = cradle_l3_main.epoch;
       return 0;
@@ -446,7 +525,7 @@ xc_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     xc_unrealize (vm, xc);
 
   /* the label is this cross-connect's from now on, whatever it was */
-  if (!is_vtep && local_id)
+  if (!is_vtep && !is_sid && local_id)
     {
       cradle_l3_mpls_start (vm);
       cradle_l3_label_release (vm, local_id);
@@ -460,6 +539,7 @@ xc_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
       xc->vid = vid;
       xc->sw_if_index = vid ? ~0 : sw_if_index;
       xc->tx_sw_if_index = xc->rx_sw_if_index = ~0;
+      xc->relay = ~0;
       hash_set (xm->xc_by_port, xc_key (sw_if_index, vid), xc - xm->xcs);
     }
 
@@ -474,10 +554,17 @@ xc_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   xc->addr = addr;
   xc->remote_id = remote_id;
   xc->local_id = local_id;
+  xc->local_sid = local_sid;
+  xc->has_local_sid = has_local_sid;
   xc->epoch = cradle_l3_main.epoch;
   xc->has_failed = 0;
 
   xc_realize (vm, xc);
+  /* what makes the way to a SID is there or is not, and does not come
+     later: the client is told */
+  if (is_sid && xc->has_failed)
+    return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+		    "VPP did not make the cross-connect to the SID, see its log");
   return 0;
 }
 
@@ -538,6 +625,17 @@ cradle_xc_source_changed (vlib_main_t *vm, int is_ip6)
 	xc->has_failed = 0;
 	xc_realize (vm, xc);
       }
+}
+
+void
+cradle_xc_srv6_source_changed (vlib_main_t *vm)
+{
+  cradle_xc_main_t *xm = &cradle_xc_main;
+  cradle_xc_t *xc;
+
+  pool_foreach (xc, xm->xcs)
+    if (xc->kind == CRADLE_L2_REMOTE_SID && xc->tx_sw_if_index != ~0)
+      xc_encap_set (vm, xc);
 }
 
 /* An interface which is deleted takes its cross-connects with it: VPP has
@@ -650,7 +748,14 @@ cradle_xc_show (vlib_main_t *vm)
       else
 	s = format (s, "no tunnel%s", xc->has_failed ? ", VPP refused it" : "");
 
-      if (xc->local_id == 0)
+      if (xc->kind == CRADLE_L2_REMOTE_SID)
+	{
+	  if (xc->has_local_sid)
+	    s = format (s, ", back to SID %U", format_ip6_address, &xc->local_sid);
+	  else
+	    s = format (s, ", nothing comes back");
+	}
+      else if (xc->local_id == 0)
 	s = format (s, ", nothing comes back");
       else
 	{

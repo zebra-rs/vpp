@@ -3,8 +3,8 @@
  */
 
 /*
- * The L2 calls of the contract: bridge domains, and EVPN over VXLAN and
- * over MPLS.
+ * The L2 calls of the contract: bridge domains, and EVPN over VXLAN, over
+ * MPLS and over SRv6.
  *
  * A bridge domain of the contract is a bridge domain of VPP with the same
  * id. A port which SetPort puts in one is an interface of that bridge
@@ -14,8 +14,9 @@
  * What leaves the router leaves through a remote, which is a tunnel of VPP,
  * one for each bridge domain the remote is named in: to another VTEP a
  * VXLAN tunnel, to another PE with its label an MPLS tunnel which carries
- * frames. The tunnel is an interface of the bridge domain as a port is,
- * with these differences:
+ * frames, to a SID a relay of the plugin which puts the frame in an IPv6
+ * packet, see relay.h. The tunnel is an interface of the bridge domain as
+ * a port is, with these differences:
  *
  * - it is in split horizon group 1, so a frame which came from one remote is
  *   not sent to another;
@@ -39,7 +40,13 @@
  * see l3.c, and which says nothing of where it came from: the frame comes
  * in at one interface which the bridge domain has for its labels, a
  * loopback in the group of the tunnels on which nothing is learned and to
- * which nothing is flooded.
+ * which nothing is flooded. What comes to a SID of the bridge domain comes
+ * in likewise at one relay, see srv6.c, and there the packet says which
+ * router sent the frame.
+ *
+ * Ethernet segments and E-Tree change which of the flooded frames an
+ * interface gets and where a frame to an address goes: see es.c, etree.h
+ * and the gates of the slots below.
  *
  * WatchFdb says what VPP learned on the ports. VPP does not tell: while a
  * client watches, its L2 FIB is looked through every CRADLE_L2_SCAN_INTERVAL
@@ -47,8 +54,13 @@
  */
 
 #include <cradle/cradle.h>
+#include <cradle/es.h>
+#include <cradle/etree.h>
 #include <cradle/irb.h>
+#include <cradle/srv6.h>
 #include <cradle/l2.h>
+#include <cradle/mpls_dpo.h>
+#include <cradle/relay.h>
 #include <cradle/xc.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/l2/l2_input.h>
@@ -56,8 +68,7 @@
 
 #define L2_EVENT_RING_SIZE (1 << CRADLE_FDB_EVENT_LOG2)
 
-/* the split horizon group of the remotes */
-#define L2_REMOTE_SHG 1
+#define L2_REMOTE_SHG CRADLE_L2_REMOTE_SHG
 
 cradle_l2_main_t cradle_l2_main;
 
@@ -97,8 +108,8 @@ cradle_l2_hash_unset (uword **h, const void *key)
  * Bridge domains
  */
 
-static cradle_bd_t *
-l2_bd_find (u32 id)
+cradle_bd_t *
+cradle_l2_bd_find (u32 id)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
   uword *p = hash_get (lm->bd_by_id, id);
@@ -108,11 +119,11 @@ l2_bd_find (u32 id)
 
 /* The bridge domain, which is made if VPP does not have it. 0 with the
    error set if the id is not one of a bridge domain. */
-static cradle_bd_t *
-l2_bd_get (vlib_main_t *vm, u32 id, l3_err_t *e)
+cradle_bd_t *
+cradle_l2_bd_get (vlib_main_t *vm, u32 id, l3_err_t *e)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
-  cradle_bd_t *bd = l2_bd_find (id);
+  cradle_bd_t *bd = cradle_l2_bd_find (id);
   int is_ours = 0;
   u32 bd_index;
 
@@ -156,6 +167,8 @@ l2_bd_get (vlib_main_t *vm, u32 id, l3_err_t *e)
   bd->id = id;
   bd->bd_index = bd_index;
   bd->label_sw_if_index = ~0;
+  bd->leaf_rx = ~0;
+  bd->sid_rx = ~0;
   bd->is_ours = is_ours;
   hash_set (lm->bd_by_id, id, bd - lm->bds);
   vec_validate (lm->bd_by_index, bd_index);
@@ -165,12 +178,13 @@ l2_bd_get (vlib_main_t *vm, u32 id, l3_err_t *e)
 
 /* The bridge domain goes if nothing of the client is left in it. Every call
    which may have taken the last thing out of one ends with this. */
-static void
-l2_bd_put (vlib_main_t *vm, cradle_bd_t *bd)
+void
+cradle_l2_bd_put (vlib_main_t *vm, cradle_bd_t *bd)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
 
-  if (bd->n_ports || bd->n_remotes || bd->n_fdb || bd->n_members || bd->n_labels || bd->vni)
+  if (bd->n_ports || bd->n_remotes || bd->n_fdb || bd->n_members || bd->n_labels || bd->n_sids ||
+      bd->n_groups || bd->vni)
     return;
 
   if (bd->is_ours)
@@ -193,6 +207,48 @@ l2_bd_put (vlib_main_t *vm, cradle_bd_t *bd)
 }
 
 /*
+ * Peers
+ */
+
+u32
+cradle_l2_peer_get (const ip46_address_t *addr)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  uword *p = hash_get_mem (lm->peer_by_addr, addr);
+  cradle_l2_peer_t *peer;
+
+  if (p)
+    peer = pool_elt_at_index (lm->peers, p[0]);
+  else
+    {
+      /* a worker looks up who sent a packet to a SID */
+      vlib_worker_thread_barrier_sync (vlib_get_main ());
+      pool_get_zero (lm->peers, peer);
+      peer->addr = *addr;
+      cradle_l2_hash_set (&lm->peer_by_addr, addr, sizeof (*addr), peer - lm->peers);
+      vlib_worker_thread_barrier_release (vlib_get_main ());
+    }
+
+  peer->n_refs++;
+  return peer - lm->peers;
+}
+
+void
+cradle_l2_peer_put (u32 index)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_l2_peer_t *peer = pool_elt_at_index (lm->peers, index);
+
+  if (--peer->n_refs)
+    return;
+
+  vlib_worker_thread_barrier_sync (vlib_get_main ());
+  cradle_l2_hash_unset (&lm->peer_by_addr, &peer->addr);
+  pool_put (lm->peers, peer);
+  vlib_worker_thread_barrier_release (vlib_get_main ());
+}
+
+/*
  * Remotes
  */
 
@@ -201,11 +257,29 @@ format_l2_remote_key (u8 *s, va_list *args)
 {
   const cradle_l2_remote_key_t *key = va_arg (*args, cradle_l2_remote_key_t *);
 
-  s = format (s, "%s %U", key->kind == CRADLE_L2_REMOTE_VTEP ? "VTEP" : "PE", format_ip46_address,
-	      &key->addr, key->is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4);
+  s = format (s, "%s %U",
+	      key->kind == CRADLE_L2_REMOTE_VTEP ? "VTEP" :
+	      key->kind == CRADLE_L2_REMOTE_SID	 ? "SID" :
+						   "PE",
+	      format_ip46_address, &key->addr, key->is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4);
   if (key->kind == CRADLE_L2_REMOTE_PE)
     s = format (s, " label %u", key->label);
+  if (key->is_es)
+    s = format (s, " and %u, of segment %U", key->label2, format_cradle_esi, key->esi);
+  if (key->is_leaf && key->kind == CRADLE_L2_REMOTE_SID)
+    s = format (s, ", of the leaves");
+  else if (key->is_leaf)
+    s = format (s, " and %u, of the leaves", key->label2);
   return s;
+}
+
+u8 *
+format_cradle_l2_remote (u8 *s, va_list *args)
+{
+  u32 index = va_arg (*args, u32);
+
+  return format (s, "%U", format_l2_remote_key,
+		 &pool_elt_at_index (cradle_l2_main.remotes, index)->key);
 }
 
 static void
@@ -216,6 +290,18 @@ l2_remote_mk_key (u32 bd_id, const cradle_l2_remote_addr_t *ra, cradle_l2_remote
   key->kind = ra->kind;
   key->is_ip6 = ra->addr.is_ip6;
   key->label = ra->label;
+  if (ra->has_esi)
+    {
+      key->is_es = 1;
+      key->label2 = ra->label2;
+      clib_memcpy (key->esi, ra->esi, CRADLE_ESI_LEN);
+    }
+  else if (ra->has_leaf)
+    {
+      key->is_leaf = 1;
+      /* of a SID the key is the SID, and where the frames go may change */
+      key->label2 = ra->kind == CRADLE_L2_REMOTE_SID ? 0 : ra->label2;
+    }
   l3_mk_addr (&ra->addr, &key->addr);
 }
 
@@ -354,10 +440,11 @@ cradle_l2_tunnel_del (vlib_main_t *vm, const ip46_address_t *src, const ip46_add
    domain. It has one path: to the address of the PE, by whatever route the
    default table has to it, under the label of the PE. That route has to
    have labels of its own, as VPP sends nothing which is labelled by a route
-   which has none, see l3_route_add(). */
+   which has none, see l3_route_add(). A second label, if there is one, is
+   under that of the PE. */
 int
 cradle_l2_mpls_tunnel_add (vlib_main_t *vm, const ip46_address_t *addr, int is_ip6, u32 pe_label,
-			   u32 bd_index, int is_flooded, u32 *sw_if_indexp)
+			   u32 label2, u32 bd_index, int is_flooded, u32 *sw_if_indexp)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
   fib_protocol_t fproto = is_ip6 ? FIB_PROTOCOL_IP6 : FIB_PROTOCOL_IP4;
@@ -383,6 +470,11 @@ cradle_l2_mpls_tunnel_add (vlib_main_t *vm, const ip46_address_t *addr, int is_i
   /* the vector of the labels is the tunnel's once it has the path */
   sw_if_index = vnet_mpls_tunnel_create (1 /* l2_only */, 0 /* is_multicast */, 0);
   vec_add1 (path.frp_label_stack, label);
+  if (label2)
+    {
+      label.fml_value = label2;
+      vec_add1 (path.frp_label_stack, label);
+    }
   vec_add1 (paths, path);
   vnet_mpls_tunnel_path_add (sw_if_index, paths);
   vec_free (paths);
@@ -416,6 +508,51 @@ cradle_l2_mpls_tunnel_del (vlib_main_t *vm, u32 sw_if_index)
   lm->n_tunnel_dels++;
 }
 
+static void l2_remote_set_flood (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem);
+
+/* The header of the packets to a SID: from the address of this router to
+   the SID, or to the SID with the argument for the leaves. */
+static void
+l2_remote_encap_set (vlib_main_t *vm, cradle_l2_remote_t *rem)
+{
+  cradle_relay_t *r;
+
+  if (rem->key.kind != CRADLE_L2_REMOTE_SID || rem->sw_if_index == ~0)
+    return;
+
+  cradle_relay_change_begin (vm);
+  r = cradle_relay_get (rem->encap);
+  r->has_encap = 1;
+  cradle_srv6_encap_source (&r->encap_src);
+  r->encap_dst = rem->key.is_leaf ? rem->leaf_sid : rem->key.addr.ip6;
+  cradle_relay_change_end (vm);
+}
+
+void
+cradle_l2_srv6_source_changed (vlib_main_t *vm)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_l2_remote_t *rem;
+
+  pool_foreach (rem, lm->remotes)
+    l2_remote_encap_set (vm, rem);
+}
+
+/* What comes in at the tunnel of a VTEP is what that VTEP sent over, and
+   is of a leaf if the VTEP has leaves alone. */
+static void
+l2_remote_origin_set (vlib_main_t *vm, cradle_l2_remote_t *rem)
+{
+  cradle_origin_t origin = { .flags = CRADLE_ORIGIN_F_CORE, .peer = rem->peer + 1 };
+
+  if (rem->key.kind != CRADLE_L2_REMOTE_VTEP || rem->sw_if_index == ~0)
+    return;
+
+  if (cradle_etree_is_leaf_only (rem->key.bd_id, &rem->key.addr))
+    origin.flags |= CRADLE_ORIGIN_F_LEAF;
+  cradle_origin_set (vm, rem->sw_if_index, &origin);
+}
+
 /* Makes the tunnel of the remote and puts it in the bridge domain, if VPP
    has what the tunnel is made of. Without a tunnel the remote waits. */
 static void
@@ -430,10 +567,38 @@ l2_remote_realize (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
   if (rem->sw_if_index != ~0 || rem->has_failed)
     return;
 
+  if (rem->key.kind == CRADLE_L2_REMOTE_SID)
+    {
+      /* A relay stands for the router: an interface of the bridge domain
+	 which puts the frame in a packet to the SID. */
+      if ((rv =
+	     cradle_relay_add (vm, bd->bd_index, L2_REMOTE_SHG, 0 /* is_flooded */, &rem->encap)))
+	{
+	  log_err ("bridge domain %u, %U: VPP did not make the relay, error %d", bd->id,
+		   format_l2_remote_key, &rem->key, rv);
+	  rem->has_failed = 1;
+	  lm->n_tunnel_errors++;
+	  return;
+	}
+      /* counted with the tunnels, which it is in the place of */
+      lm->n_tunnels++;
+      lm->n_tunnel_adds++;
+      rem->sw_if_index = cradle_relay_get (rem->encap)->sw_if_index;
+      rem->is_flooded = 0;
+      l2_remote_encap_set (vm, rem);
+      l2_remote_set_flood (vm, bd, rem);
+      if (rem->n_holds)
+	cradle_es_remote_changed (vm, rem - lm->remotes);
+      return;
+    }
+
   if (rem->key.kind == CRADLE_L2_REMOTE_PE)
     {
+      /* in the flood list it is put by l2_remote_set_flood(), which knows
+	 whether a gate is there in its place */
       if ((rv = cradle_l2_mpls_tunnel_add (vm, &rem->key.addr, rem->key.is_ip6, rem->key.label,
-					   bd->bd_index, is_flooded, &sw_if_index)))
+					   rem->key.label2, bd->bd_index, 0 /* is_flooded */,
+					   &sw_if_index)))
 	{
 	  log_err ("bridge domain %u, %U: VPP did not make the tunnel, error %d", bd->id,
 		   format_l2_remote_key, &rem->key, rv);
@@ -441,7 +606,10 @@ l2_remote_realize (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
 	  return;
 	}
       rem->sw_if_index = sw_if_index;
-      rem->is_flooded = is_flooded;
+      rem->is_flooded = 0;
+      l2_remote_set_flood (vm, bd, rem);
+      if (rem->n_holds)
+	cradle_es_remote_changed (vm, rem - lm->remotes);
       return;
     }
 
@@ -460,25 +628,130 @@ l2_remote_realize (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
   rem->sw_if_index = sw_if_index;
   rem->tunnel_vni = bd->vni;
   rem->is_flooded = is_flooded;
+  l2_remote_origin_set (vm, rem);
+  /* the frames of the leaves may not be for it */
+  l2_remote_set_flood (vm, bd, rem);
+
+  if (rem->n_holds)
+    cradle_es_remote_changed (vm, rem - lm->remotes);
 }
 
-/* The tunnel goes. The addresses behind it have left the L2 FIB. */
+/* The tunnel goes. The addresses behind it have left the L2 FIB, and who
+   holds the remote is told before the interface is no more. */
 static void
 l2_remote_unrealize (vlib_main_t *vm, cradle_l2_remote_t *rem)
 {
-  if (rem->sw_if_index == ~0)
+  u32 sw_if_index = rem->sw_if_index;
+
+  if (sw_if_index == ~0)
     return;
 
-  if (rem->key.kind == CRADLE_L2_REMOTE_PE)
-    cradle_l2_mpls_tunnel_del (vm, rem->sw_if_index);
-  else
-    cradle_l2_tunnel_del (vm, &rem->tunnel_src, &rem->key.addr, rem->key.is_ip6, rem->tunnel_vni);
   rem->sw_if_index = ~0;
   rem->is_flooded = 0;
+  if (rem->gate != ~0)
+    {
+      cradle_relay_del (vm, rem->gate);
+      rem->gate = ~0;
+    }
+  if (rem->n_holds)
+    cradle_es_remote_changed (vm, rem - cradle_l2_main.remotes);
+
+  /* the vxlan plugin gives the interface to its next tunnel */
+  cradle_origin_clear (vm, sw_if_index);
+
+  if (rem->key.kind == CRADLE_L2_REMOTE_SID)
+    {
+      cradle_relay_del (vm, rem->encap);
+      rem->encap = ~0;
+      cradle_l2_main.n_tunnels--;
+      cradle_l2_main.n_tunnel_dels++;
+    }
+  else if (rem->key.kind == CRADLE_L2_REMOTE_PE)
+    cradle_l2_mpls_tunnel_del (vm, sw_if_index);
+  else
+    cradle_l2_tunnel_del (vm, &rem->tunnel_src, &rem->key.addr, rem->key.is_ip6, rem->tunnel_vni);
 }
 
-/* Whether the remote gets the flooded frames has changed: its tunnel moves
-   in the flood list of the bridge domain, which is ordered by the class. */
+/* How a remote gets the flooded frames. */
+typedef struct
+{
+  u8 is_wanted; /* it gets them */
+  u8 is_gated;	/* and not all: a relay is in the flood list for its tunnel */
+  u8 flags;	/* of the relay */
+  u16 only_segment;
+  uword *not_segments;
+} l2_flood_t;
+
+static int
+l2_remote_is_same_pe (const cradle_l2_remote_t *a, const cradle_l2_remote_t *b)
+{
+  return a->key.bd_id == b->key.bd_id && a->key.kind == b->key.kind &&
+	 a->key.is_ip6 == b->key.is_ip6 && ip46_address_is_equal (&a->key.addr, &b->key.addr);
+}
+
+/* The slot of a segment gets the frames of the segment, and the slot of
+   the leaves those of the leaf ports. The slot of the same PE which is of
+   neither gets all others: not the frames of the segments which have a
+   slot of their own to that PE, and not those of the leaves if they have
+   one. Nothing of a leaf goes to a router which has leaves alone, or which
+   the client said gets none. */
+static void
+l2_remote_flood (cradle_l2_remote_t *rem, l2_flood_t *fl)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_l2_remote_t *other;
+
+  clib_memset (fl, 0, sizeof (*fl));
+  fl->is_wanted = rem->is_slot || rem->n_flood;
+
+  if (!fl->is_wanted)
+    return;
+
+  if (rem->key.is_leaf)
+    {
+      fl->is_gated = 1;
+      fl->flags = CRADLE_RELAY_F_ONLY_LEAF;
+      return;
+    }
+
+  if (rem->key.kind == CRADLE_L2_REMOTE_VTEP ?
+	cradle_etree_is_leaf_only (rem->key.bd_id, &rem->key.addr) :
+	cradle_etree_is_root_only (&rem->key.addr, rem->key.label))
+    {
+      fl->is_gated = 1;
+      fl->flags = CRADLE_RELAY_F_NOT_LEAF;
+    }
+
+  if (rem->key.is_es)
+    {
+      fl->is_gated = 1;
+      fl->only_segment = rem->segment + 1;
+    }
+
+  if (rem->key.kind == CRADLE_L2_REMOTE_VTEP || lm->n_es_slots == 0)
+    return;
+
+  pool_foreach (other, lm->remotes)
+    {
+      if (other == rem || !other->is_slot || !l2_remote_is_same_pe (rem, other))
+	continue;
+
+      if (other->key.is_leaf)
+	{
+	  fl->is_gated = 1;
+	  fl->flags |= CRADLE_RELAY_F_NOT_LEAF;
+	}
+      else if (other->key.is_es && !rem->key.is_es)
+	{
+	  fl->is_gated = 1;
+	  fl->not_segments = clib_bitmap_set (fl->not_segments, other->segment + 1, 1);
+	}
+    }
+}
+
+/* Whether the remote gets the flooded frames has changed, or which of them:
+   its tunnel moves in the flood list of the bridge domain, which is ordered
+   by the class, or leaves it for a gate. */
 static void
 l2_remote_set_flood (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
 {
@@ -488,21 +761,89 @@ l2_remote_set_flood (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
     .flags = L2_FLOOD_MEMBER_NORMAL,
     .shg = L2_REMOTE_SHG,
   };
-  u8 is_flooded = rem->is_slot || rem->n_flood;
   l2_bridge_domain_t *bd_config;
+  cradle_relay_t *gate;
+  u8 is_flooded;
+  l2_flood_t fl;
+  int rv;
 
-  if (rem->sw_if_index == ~0 || rem->is_flooded == is_flooded)
+  if (rem->sw_if_index == ~0)
     return;
 
-  vlib_worker_thread_barrier_sync (vm);
-  bd_config = vec_elt_at_index (l2input_main.bd_configs, bd->bd_index);
-  bd_remove_member (bd_config, rem->sw_if_index);
-  vnet_get_sw_interface (vnm, rem->sw_if_index)->flood_class =
-    is_flooded ? VNET_FLOOD_CLASS_TUNNEL_NORMAL : VNET_FLOOD_CLASS_NO_FLOOD;
-  bd_add_member (bd_config, &member);
-  vlib_worker_thread_barrier_release (vm);
+  l2_remote_flood (rem, &fl);
+  is_flooded = fl.is_wanted && !fl.is_gated;
 
-  rem->is_flooded = is_flooded;
+  if (rem->is_flooded != is_flooded)
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      bd_config = vec_elt_at_index (l2input_main.bd_configs, bd->bd_index);
+      bd_remove_member (bd_config, rem->sw_if_index);
+      vnet_get_sw_interface (vnm, rem->sw_if_index)->flood_class =
+	is_flooded ? VNET_FLOOD_CLASS_TUNNEL_NORMAL : VNET_FLOOD_CLASS_NO_FLOOD;
+      bd_add_member (bd_config, &member);
+      vlib_worker_thread_barrier_release (vm);
+
+      rem->is_flooded = is_flooded;
+    }
+
+  if (!fl.is_gated)
+    {
+      if (rem->gate != ~0)
+	{
+	  cradle_relay_del (vm, rem->gate);
+	  rem->gate = ~0;
+	}
+      return;
+    }
+
+  if (rem->gate == ~0 &&
+      (rv = cradle_relay_add (vm, bd->bd_index, L2_REMOTE_SHG, 1 /* is_flooded */, &rem->gate)))
+    {
+      log_err ("bridge domain %u, %U: VPP did not make the relay, error %d", bd->id,
+	       format_l2_remote_key, &rem->key, rv);
+      rem->gate = ~0;
+      clib_bitmap_free (fl.not_segments);
+      return;
+    }
+
+  cradle_relay_change_begin (vm);
+  gate = cradle_relay_get (rem->gate);
+  gate->target = rem->sw_if_index;
+  gate->flags = fl.flags;
+  gate->only_segment = fl.only_segment;
+  clib_bitmap_free (gate->not_segments);
+  gate->not_segments = fl.not_segments;
+  cradle_relay_change_end (vm);
+}
+
+/* A slot of a segment or of the leaves to a PE has come or gone: the other
+   slots of the PE get its frames no more, or again. */
+static void
+l2_pe_slots_update (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_key_t *key)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_l2_remote_t *rem;
+
+  pool_foreach (rem, lm->remotes)
+    if (rem->key.bd_id == key->bd_id && rem->key.kind == key->kind &&
+	rem->key.is_ip6 == key->is_ip6 && ip46_address_is_equal (&rem->key.addr, &key->addr))
+      l2_remote_set_flood (vm, bd, rem);
+}
+
+/* What the client said of a router with this address has changed: whether
+   it has leaves alone, or gets nothing of a leaf. */
+void
+cradle_l2_etree_remote_changed (vlib_main_t *vm, const ip46_address_t *addr)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_l2_remote_t *rem;
+
+  pool_foreach (rem, lm->remotes)
+    if (ip46_address_is_equal (&rem->key.addr, addr))
+      {
+	l2_remote_origin_set (vm, rem);
+	l2_remote_set_flood (vm, cradle_l2_bd_find (rem->key.bd_id), rem);
+      }
 }
 
 /* The remote, which is made if it is not there. 0 with the error set if VPP
@@ -513,21 +854,58 @@ l2_remote_get (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *
   cradle_l2_main_t *lm = &cradle_l2_main;
   cradle_l2_remote_key_t key;
   cradle_l2_remote_t *rem;
+  u32 segment = ~0;
 
-  if (ra->kind == CRADLE_L2_REMOTE_SID || ra->asks)
+  if (ra->kind == CRADLE_L2_REMOTE_ES)
     {
-      l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED, "%s not implemented by VPP",
-	       ra->kind == CRADLE_L2_REMOTE_SID ? "EVPN over SRv6 is" :
-	       ra->asks & CRADLE_L2_ASKS_ESI	? "Ethernet segments are" :
-	       ra->asks & CRADLE_L2_ASKS_ETREE	? "E-Tree is" :
-						  "a nexthop to reach a remote by is");
+      l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "an Ethernet segment is not a router");
+      return 0;
+    }
+
+  if (ra->asks)
+    {
+      l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
+	       "a nexthop to reach a remote by is not implemented by VPP");
+      return 0;
+    }
+
+  if (ra->kind == CRADLE_L2_REMOTE_SID && !ra->addr.is_ip6)
+    {
+      l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "a SID is an IPv6 address");
+      return 0;
+    }
+
+  if (ra->has_leaf && ra->kind == CRADLE_L2_REMOTE_VTEP)
+    {
+      l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+	       "a slot for the leaves of an E-Tree is one to a PE, with its label for them, "
+	       "or to a SID");
+      return 0;
+    }
+
+  /* a VTEP tells the segment of a frame by who sent it, and has no label
+     for it */
+  if (ra->has_esi && ra->kind != CRADLE_L2_REMOTE_PE)
+    {
+      l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+	       "a slot for an Ethernet segment is one to a PE, with the label of the segment");
       return 0;
     }
 
   l2_remote_mk_key (bd->id, ra, &key);
 
   if ((rem = l2_remote_find (&key)))
-    return rem;
+    {
+      /* the leaves of a SID: where their frames go is that of the last
+	 call */
+      if (key.kind == CRADLE_L2_REMOTE_SID && key.is_leaf &&
+	  clib_memcmp (&rem->leaf_sid, ra->leaf_sid.addr, sizeof (rem->leaf_sid)))
+	{
+	  clib_memcpy (&rem->leaf_sid, ra->leaf_sid.addr, sizeof (rem->leaf_sid));
+	  l2_remote_encap_set (vm, rem);
+	}
+      return rem;
+    }
 
   if (ra->kind == CRADLE_L2_REMOTE_VTEP && lm->vxlan_add_del_tunnel == 0)
     {
@@ -539,7 +917,9 @@ l2_remote_get (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *
     {
       l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%U is not the address of a %s",
 	       format_ip46_address, &key.addr, key.is_ip6 ? IP46_TYPE_IP6 : IP46_TYPE_IP4,
-	       ra->kind == CRADLE_L2_REMOTE_VTEP ? "VTEP" : "PE");
+	       ra->kind == CRADLE_L2_REMOTE_VTEP ? "VTEP" :
+	       ra->kind == CRADLE_L2_REMOTE_SID	 ? "SID" :
+						   "PE");
       return 0;
     }
 
@@ -551,6 +931,16 @@ l2_remote_get (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *
 		   "label %u: reserved, or not a label of 20 bits", key.label);
 	  return 0;
 	}
+      if ((key.is_es || key.is_leaf) &&
+	  (key.label2 < CRADLE_LABEL_MIN_UNRESERVED || key.label2 > CRADLE_LABEL_MAX))
+	{
+	  l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		   "label %u of the %s: reserved, or not a label of 20 bits", key.label2,
+		   key.is_es ? "segment" : "leaves");
+	  return 0;
+	}
+      if (key.is_es && cradle_es_hold (key.esi, &segment, e) < 0)
+	return 0;
       /* the MPLS table, and MPLS on the interfaces */
       cradle_l3_mpls_start (vm);
     }
@@ -558,6 +948,13 @@ l2_remote_get (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *
   pool_get_zero (lm->remotes, rem);
   rem->key = key;
   rem->sw_if_index = ~0;
+  rem->gate = ~0;
+  rem->encap = ~0;
+  if (key.kind == CRADLE_L2_REMOTE_SID && key.is_leaf)
+    clib_memcpy (&rem->leaf_sid, ra->leaf_sid.addr, sizeof (rem->leaf_sid));
+  rem->segment = segment;
+  lm->n_es_slots += key.is_es || key.is_leaf;
+  rem->peer = ra->kind == CRADLE_L2_REMOTE_VTEP ? cradle_l2_peer_get (&key.addr) : ~0;
   cradle_l2_hash_set (&lm->remote_by_key, &key, sizeof (key), rem - lm->remotes);
   bd->n_remotes++;
 
@@ -565,19 +962,95 @@ l2_remote_get (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *
   return rem;
 }
 
-/* The remote goes if no address is behind it and no slot names it. */
+/* The remote goes if no address is behind it, no slot names it and nobody
+   holds it. */
 static void
 l2_remote_put (vlib_main_t *vm, cradle_bd_t *bd, cradle_l2_remote_t *rem)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
 
-  if (rem->n_fdb || rem->is_slot)
+  cradle_l2_remote_key_t key = rem->key;
+  u32 segment = rem->segment;
+
+  if (rem->n_fdb || rem->is_slot || rem->n_holds)
     return;
 
   l2_remote_unrealize (vm, rem);
+  if (rem->peer != ~0)
+    cradle_l2_peer_put (rem->peer);
   cradle_l2_hash_unset (&lm->remote_by_key, &rem->key);
   pool_put (lm->remotes, rem);
   bd->n_remotes--;
+
+  if (key.is_es || key.is_leaf)
+    {
+      lm->n_es_slots--;
+      if (key.is_es)
+	cradle_es_release (segment);
+      l2_pe_slots_update (vm, bd, &key);
+    }
+}
+
+int
+cradle_l2_remote_hold (vlib_main_t *vm, cradle_bd_t *bd, const cradle_l2_remote_addr_t *ra,
+		       u32 *remote, l3_err_t *e)
+{
+  cradle_l2_remote_t *rem = l2_remote_get (vm, bd, ra, e);
+
+  if (rem == 0)
+    return -1;
+
+  rem->n_holds++;
+  *remote = rem - cradle_l2_main.remotes;
+  return 0;
+}
+
+/* The bridge domain is not put: who held the remote has it still. */
+void
+cradle_l2_remote_release (vlib_main_t *vm, u32 remote)
+{
+  cradle_l2_remote_t *rem = pool_elt_at_index (cradle_l2_main.remotes, remote);
+
+  rem->n_holds--;
+  l2_remote_put (vm, cradle_l2_bd_find (rem->key.bd_id), rem);
+}
+
+void
+cradle_l2_port_origin_update (vlib_main_t *vm, cradle_port_t *port)
+{
+  u32 segment = cradle_es_port_segment (port);
+  cradle_origin_t origin = {};
+
+  if (segment != ~0)
+    origin.segment = segment + 1;
+  if (cradle_etree_port_is_leaf (port))
+    origin.flags |= CRADLE_ORIGIN_F_LEAF;
+  cradle_origin_set (vm, port->sw_if_index, &origin);
+}
+
+void
+cradle_l2_member_set_flood (vlib_main_t *vm, u32 bd_index, u32 sw_if_index, u32 shg,
+			    vnet_flood_class_t flood_class)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  l2_flood_member_t member = {
+    .sw_if_index = sw_if_index,
+    .flags = L2_FLOOD_MEMBER_NORMAL,
+    .shg = shg,
+  };
+  l2_bridge_domain_t *bd_config;
+
+  int is_member;
+
+  /* An interface which is being deleted may have left the bridge domain:
+     it gets its class and no more. */
+  vlib_worker_thread_barrier_sync (vm);
+  bd_config = vec_elt_at_index (l2input_main.bd_configs, bd_index);
+  is_member = bd_remove_member (bd_config, sw_if_index) == 0;
+  vnet_get_sw_interface (vnm, sw_if_index)->flood_class = flood_class;
+  if (is_member)
+    bd_add_member (bd_config, &member);
+  vlib_worker_thread_barrier_release (vm);
 }
 
 /*
@@ -608,11 +1081,25 @@ l2_fdb_install (cradle_bd_t *bd, cradle_fdb_t *f)
 
   if (f->remote != ~0)
     sw_if_index = pool_elt_at_index (lm->remotes, f->remote)->sw_if_index;
+  else if (f->group != ~0)
+    sw_if_index = cradle_es_group_sw_if_index (f->group);
   else
     sw_if_index = pool_elt_at_index (cradle_l3_main.ports, f->port)->sw_if_index;
 
   if (sw_if_index == ~0)
     return;
+
+  /* An address of a leaf on another router: a filter stands before what
+     it is behind. Without it the address is not put there at all. */
+  if (f->is_leaf && f->port == ~0)
+    {
+      u32 filter = cradle_etree_filter_get (vlib_get_main (), bd->bd_index, sw_if_index);
+
+      if (filter == ~0)
+	return;
+      f->filter_target = sw_if_index;
+      sw_if_index = filter;
+    }
 
   l2fib_add_entry (key.fields.mac, bd->bd_index, sw_if_index, L2FIB_ENTRY_RESULT_FLAG_NONE);
   f->sw_if_index = sw_if_index;
@@ -630,6 +1117,12 @@ l2_fdb_uninstall (cradle_bd_t *bd, cradle_fdb_t *f)
 
   l2fib_del_entry (key.fields.mac, bd->bd_index, f->sw_if_index);
   f->sw_if_index = ~0;
+
+  if (f->filter_target != ~0)
+    {
+      cradle_etree_filter_put (vlib_get_main (), f->filter_target);
+      f->filter_target = ~0;
+    }
 }
 
 /* The address no longer leads anywhere. */
@@ -652,8 +1145,11 @@ l2_fdb_detach (vlib_main_t *vm, cradle_bd_t *bd, cradle_fdb_t *f)
 	}
       l2_remote_put (vm, bd, rem);
     }
+  else if (f->group != ~0)
+    cradle_es_group_put (vm, f->group);
 
   f->remote = ~0;
+  f->group = ~0;
   f->port = ~0;
 }
 
@@ -668,32 +1164,49 @@ l2_fdb_free (vlib_main_t *vm, cradle_bd_t *bd, cradle_fdb_t *f)
   bd->n_fdb--;
 }
 
-/* Sets an address behind a remote, or on a port if ra is 0. */
+/* Sets an address behind a remote or behind the routers of an Ethernet
+   segment, or on a port if ra is 0. */
 static int
 l2_fdb_add (vlib_main_t *vm, u32 bd_id, const u8 *mac, const cradle_l2_remote_addr_t *ra,
 	    const char *port_name, l3_err_t *e)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
   int is_flood = !memcmp (mac, l2_mac_flood, sizeof (l2_mac_flood));
-  u32 remote = ~0, port_index = ~0;
+  int is_es = ra && ra->kind == CRADLE_L2_REMOTE_ES;
+  u32 remote = ~0, group = ~0, port_index = ~0;
   cradle_l2_remote_t *rem = 0;
   cradle_bd_t *bd;
   cradle_fdb_t *f;
   u64 key;
 
-  if (ethernet_address_cast (mac) && !(is_flood && ra))
+  if (ethernet_address_cast (mac) && !(is_flood && ra && !is_es))
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
 		    "%U is the address of a group: a frame to it is flooded", format_mac_address,
 		    mac);
 
-  if ((bd = l2_bd_get (vm, bd_id, e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, bd_id, e)) == 0)
     return -1;
 
-  if (ra)
+  if (is_es)
+    {
+      /* found again below if it is the one the address is behind */
+      if ((f = l2_fdb_find (l2fib_make_key (mac, bd->bd_index))) && f->group != ~0 &&
+	  cradle_es_group_is (f->group, bd_id, ra->esi) && f->is_leaf == ra->is_leaf)
+	{
+	  f->epoch = l2_epoch ();
+	  return 0;
+	}
+      if (cradle_es_group_get (vm, bd, ra->esi, &group, e) < 0)
+	{
+	  cradle_l2_bd_put (vm, bd);
+	  return -1;
+	}
+    }
+  else if (ra)
     {
       if ((rem = l2_remote_get (vm, bd, ra, e)) == 0)
 	{
-	  l2_bd_put (vm, bd);
+	  cradle_l2_bd_put (vm, bd);
 	  return -1;
 	}
       remote = rem - lm->remotes;
@@ -704,7 +1217,7 @@ l2_fdb_add (vlib_main_t *vm, u32 bd_id, const u8 *mac, const cradle_l2_remote_ad
 
       if (port == 0 || !port->is_l2 || port->bd_id != bd_id)
 	{
-	  l2_bd_put (vm, bd);
+	  cradle_l2_bd_put (vm, bd);
 	  return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
 			  "%s is not a port of bridge domain %u", port_name, bd_id);
 	}
@@ -717,13 +1230,14 @@ l2_fdb_add (vlib_main_t *vm, u32 bd_id, const u8 *mac, const cradle_l2_remote_ad
     {
       /* Set again as it is: VPP is not told. If the address was learned on
 	 a port since, it stays there. */
-      if (f->remote == remote && f->port == port_index)
+      if (!is_es && f->remote == remote && f->port == port_index &&
+	  f->is_leaf == (ra ? ra->is_leaf : 0))
 	{
 	  f->epoch = l2_epoch ();
 	  return 0;
 	}
 
-      /* it moves; the remote it moves to is another one and stays */
+      /* it moves; what it moves to is another one and stays */
       l2_fdb_detach (vm, bd, f);
     }
   else
@@ -732,13 +1246,16 @@ l2_fdb_add (vlib_main_t *vm, u32 bd_id, const u8 *mac, const cradle_l2_remote_ad
       f->key = key;
       f->bd = bd - lm->bds;
       f->sw_if_index = ~0;
+      f->filter_target = ~0;
       hash_set (lm->fdb_by_key, key, f - lm->fdb);
       bd->n_fdb++;
     }
 
   f->remote = remote;
+  f->group = group;
   f->port = port_index;
   f->is_flood = is_flood;
+  f->is_leaf = ra ? ra->is_leaf : 0;
   f->epoch = l2_epoch ();
 
   if (rem)
@@ -793,7 +1310,7 @@ void
 cradle_l2_del_fdb_remote (vlib_main_t *vm, cradle_req_t *r)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
-  cradle_bd_t *bd = l2_bd_find (r->del_fdb_remote.bd);
+  cradle_bd_t *bd = cradle_l2_bd_find (r->del_fdb_remote.bd);
   cradle_fdb_t *f;
 
   if (bd == 0 || (f = l2_fdb_find (l2fib_make_key (r->del_fdb_remote.mac, bd->bd_index))) == 0)
@@ -803,7 +1320,7 @@ cradle_l2_del_fdb_remote (vlib_main_t *vm, cradle_req_t *r)
     }
 
   l2_fdb_free (vm, bd, f);
-  l2_bd_put (vm, bd);
+  cradle_l2_bd_put (vm, bd);
   lm->n_fdb_dels++;
 }
 
@@ -826,6 +1343,28 @@ l2_fdb_port_gone (vlib_main_t *vm, cradle_bd_t *bd, u32 port_index)
     l2_fdb_free (vm, bd, pool_elt_at_index (lm->fdb, *i));
 
   vec_free (gone);
+}
+
+/* A group has an interface now, or another one, or none any more: none
+   while it names no router whose tunnel is there, and what is sent to an
+   address behind it is then flooded, as to an address nobody knows. */
+void
+cradle_l2_group_changed (vlib_main_t *vm, u32 group)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  u32 sw_if_index = cradle_es_group_sw_if_index (group);
+  cradle_fdb_t *f;
+
+  /* an address of a leaf is behind the group through its filter */
+  pool_foreach (f, lm->fdb)
+    if (f->group == group &&
+	(f->filter_target != ~0 ? f->filter_target : f->sw_if_index) != sw_if_index)
+      {
+	cradle_bd_t *bd = pool_elt_at_index (lm->bds, f->bd);
+
+	l2_fdb_uninstall (bd, f);
+	l2_fdb_install (bd, f);
+      }
 }
 
 /*
@@ -860,7 +1399,7 @@ l2_remotes_update (vlib_main_t *vm, cradle_bd_t *only, int is_ip6)
       {
 	l2_remote_unrealize (vm, rem);
 	rem->has_failed = 0;
-	l2_remote_realize (vm, l2_bd_find (rem->key.bd_id), rem);
+	l2_remote_realize (vm, cradle_l2_bd_find (rem->key.bd_id), rem);
       }
 
   pool_foreach (f, lm->fdb)
@@ -880,7 +1419,7 @@ l2_vni_unbind (vlib_main_t *vm, cradle_bd_t *bd)
   hash_unset (lm->bd_id_by_vni, bd->vni);
   bd->vni = 0;
   l2_remotes_update (vm, bd, -1);
-  l2_bd_put (vm, bd);
+  cradle_l2_bd_put (vm, bd);
 }
 
 void
@@ -908,13 +1447,13 @@ cradle_l2_set_vni (vlib_main_t *vm, cradle_req_t *r)
      it was before, it is no more. */
   if (r->set_vni.is_l3)
     {
-      if ((p = hash_get (lm->bd_id_by_vni, vni)) && (old = l2_bd_find (p[0])))
+      if ((p = hash_get (lm->bd_id_by_vni, vni)) && (old = cradle_l2_bd_find (p[0])))
 	l2_vni_unbind (vm, old);
       cradle_irb_set_vni (vm, r);
       return;
     }
 
-  if ((bd = l2_bd_get (vm, r->set_vni.bd, &e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, r->set_vni.bd, &e)) == 0)
     {
       cradle_req_fail (r, e.status, e.msg);
       return;
@@ -922,7 +1461,7 @@ cradle_l2_set_vni (vlib_main_t *vm, cradle_req_t *r)
   cradle_irb_unset_vni (vm, vni);
 
   /* the VNI moves from another bridge domain */
-  if ((p = hash_get (lm->bd_id_by_vni, vni)) && p[0] != bd->id && (old = l2_bd_find (p[0])))
+  if ((p = hash_get (lm->bd_id_by_vni, vni)) && p[0] != bd->id && (old = cradle_l2_bd_find (p[0])))
     l2_vni_unbind (vm, old);
 
   if (bd->vni != vni)
@@ -945,7 +1484,7 @@ cradle_l2_del_vni (vlib_main_t *vm, cradle_req_t *r)
   uword *p = hash_get (lm->bd_id_by_vni, r->del_vni.vni);
   cradle_bd_t *bd;
 
-  if (p && (bd = l2_bd_find (p[0])))
+  if (p && (bd = cradle_l2_bd_find (p[0])))
     l2_vni_unbind (vm, bd);
   else
     cradle_irb_unset_vni (vm, r->del_vni.vni);
@@ -989,14 +1528,29 @@ cradle_l2_set_vtep_source (vlib_main_t *vm, cradle_req_t *r)
  * Replication slots
  */
 
+/* Whether the slot is the one a call names. A call which deletes the slot
+   of a PE has not its labels, which a client which withdraws it may not
+   have any more. */
+static int
+l2_slot_is_meant (const cradle_l2_remote_t *rem, const cradle_l2_remote_key_t *key, int by_labels)
+{
+  const cradle_l2_remote_key_t *k = &rem->key;
+
+  return k->bd_id == key->bd_id && k->kind == key->kind && k->is_ip6 == key->is_ip6 &&
+	 ip46_address_is_equal (&k->addr, &key->addr) && k->is_es == key->is_es &&
+	 k->is_leaf == key->is_leaf && !clib_memcmp (k->esi, key->esi, CRADLE_ESI_LEN) &&
+	 (!by_labels || (k->label == key->label && k->label2 == key->label2));
+}
+
 void
 cradle_l2_add_repl_slot (vlib_main_t *vm, cradle_req_t *r)
 {
+  cradle_l2_main_t *lm = &cradle_l2_main;
   cradle_l2_remote_t *rem;
   cradle_bd_t *bd;
   l3_err_t e;
 
-  if ((bd = l2_bd_get (vm, r->repl_slot.bd, &e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, r->repl_slot.bd, &e)) == 0)
     {
       cradle_req_fail (r, e.status, e.msg);
       return;
@@ -1004,7 +1558,7 @@ cradle_l2_add_repl_slot (vlib_main_t *vm, cradle_req_t *r)
 
   if ((rem = l2_remote_get (vm, bd, &r->repl_slot.remote, &e)) == 0)
     {
-      l2_bd_put (vm, bd);
+      cradle_l2_bd_put (vm, bd);
       cradle_req_fail (r, e.status, e.msg);
       return;
     }
@@ -1012,16 +1566,41 @@ cradle_l2_add_repl_slot (vlib_main_t *vm, cradle_req_t *r)
   rem->is_slot = 1;
   rem->slot_epoch = l2_epoch ();
   l2_remote_set_flood (vm, bd, rem);
+
+  if (rem->key.is_es || rem->key.is_leaf)
+    {
+      cradle_l2_remote_key_t key = rem->key;
+      u32 *old = 0, *i;
+
+      /* A segment has one slot to a PE, and so have the leaves: the labels
+	 are those of the last call. */
+      pool_foreach (rem, lm->remotes)
+	if (rem->is_slot && l2_slot_is_meant (rem, &key, 0 /* any labels */) &&
+	    (rem->key.label != key.label || rem->key.label2 != key.label2))
+	  vec_add1 (old, rem - lm->remotes);
+
+      vec_foreach (i, old)
+	{
+	  rem = pool_elt_at_index (lm->remotes, *i);
+	  rem->is_slot = 0;
+	  l2_remote_set_flood (vm, bd, rem);
+	  l2_remote_put (vm, bd, rem);
+	}
+      vec_free (old);
+
+      l2_pe_slots_update (vm, bd, &key);
+    }
 }
 
 /* A slot which was not added is not an error. The slot of a PE is deleted
    without its label, which a client which withdraws it may not have any
-   more: the slots of the PE under every label go. */
+   more: the slots of the PE under every label go. Those of a segment are
+   another matter, and go when the segment is named. */
 void
 cradle_l2_del_repl_slot (vlib_main_t *vm, cradle_req_t *r)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
-  cradle_bd_t *bd = l2_bd_find (r->repl_slot.bd);
+  cradle_bd_t *bd = cradle_l2_bd_find (r->repl_slot.bd);
   cradle_l2_remote_key_t key;
   cradle_l2_remote_t *rem;
   u32 *slots = 0, *i;
@@ -1030,14 +1609,14 @@ cradle_l2_del_repl_slot (vlib_main_t *vm, cradle_req_t *r)
     return;
 
   l2_remote_mk_key (bd->id, &r->repl_slot.remote, &key);
+  /* the slot of the leaves is named by a label of the leaves, any */
+  if (key.is_leaf)
+    key.label = 0;
   if (key.kind == CRADLE_L2_REMOTE_PE && key.label == 0)
     {
       pool_foreach (rem, lm->remotes)
-	{
-	  key.label = rem->key.label;
-	  if (rem->is_slot && clib_memcmp (&rem->key, &key, sizeof (key)) == 0)
-	    vec_add1 (slots, rem - lm->remotes);
-	}
+	if (rem->is_slot && l2_slot_is_meant (rem, &key, 0 /* any labels */))
+	  vec_add1 (slots, rem - lm->remotes);
     }
   else if ((rem = l2_remote_find (&key)) && rem->is_slot)
     vec_add1 (slots, rem - lm->remotes);
@@ -1050,12 +1629,14 @@ cradle_l2_del_repl_slot (vlib_main_t *vm, cradle_req_t *r)
       l2_remote_put (vm, bd, rem);
     }
   vec_free (slots);
-  l2_bd_put (vm, bd);
+  cradle_l2_bd_put (vm, bd);
 }
 
 /*
  * The labels
  */
+
+static void l2_bd_leaf_rx_update (vlib_main_t *vm, cradle_bd_t *bd);
 
 /* The interface is a loopback of VPP, which nothing is sent to: it is not
    flooded to, and no address is behind it. An MPLS tunnel without a path
@@ -1066,11 +1647,12 @@ cradle_l2_label_join (vlib_main_t *vm, u32 bd_id, u32 *sw_if_index, l3_err_t *e)
 {
   cradle_bd_t *bd;
 
-  if ((bd = l2_bd_get (vm, bd_id, e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, bd_id, e)) == 0)
     return -1;
 
   if (bd->label_sw_if_index == ~0)
     {
+      cradle_origin_t origin = {};
       u8 mac[6] = {}; /* VPP gives it one */
       u32 new = ~0;
       int rv;
@@ -1083,37 +1665,158 @@ cradle_l2_label_join (vlib_main_t *vm, u32 bd_id, u32 *sw_if_index, l3_err_t *e)
 
       if (rv)
 	{
-	  l2_bd_put (vm, bd);
+	  cradle_l2_bd_put (vm, bd);
 	  return l3_fail (e, CRADLE_STATUS_INTERNAL,
 			  "bridge domain %u: VPP did not make the interface for the frames of "
 			  "its labels, error %d",
 			  bd_id, rv);
 	}
       bd->label_sw_if_index = new;
+
+      /* another router sent it over, and the label does not say which */
+      origin.flags = CRADLE_ORIGIN_F_CORE;
+      cradle_origin_set (vm, new, &origin);
+      /* a frame with a second label which says nothing comes in here too */
+      cradle_mpls_l2_set (vm, bd->bd_index, 0, new);
     }
 
   bd->n_labels++;
   *sw_if_index = bd->label_sw_if_index;
+  l2_bd_leaf_rx_update (vm, bd);
   return 0;
 }
 
 void
 cradle_l2_label_leave (vlib_main_t *vm, u32 bd_id)
 {
-  cradle_bd_t *bd = l2_bd_find (bd_id);
+  cradle_bd_t *bd = cradle_l2_bd_find (bd_id);
 
   if (bd == 0 || bd->n_labels == 0)
     return;
 
   if (--bd->n_labels == 0)
     {
+      l2_bd_leaf_rx_update (vm, bd);
       /* VPP takes the interface out of the bridge domain as it deletes it */
+      cradle_mpls_l2_set (vm, bd->bd_index, 0, ~0);
       vlib_worker_thread_barrier_sync (vm);
       vnet_delete_loopback_interface (bd->label_sw_if_index);
       vlib_worker_thread_barrier_release (vm);
       bd->label_sw_if_index = ~0;
     }
-  l2_bd_put (vm, bd);
+  cradle_l2_bd_put (vm, bd);
+}
+
+/* The frames which are sent to a SID of the bridge domain come in at a
+   relay, which nothing is sent to. It does not say where they are from:
+   the node which takes them out of their packets writes that in each, who
+   sent it and whether a leaf did. */
+int
+cradle_l2_sid_join (vlib_main_t *vm, u32 bd_id, u32 *bd_index, u32 *sw_if_index, l3_err_t *e)
+{
+  cradle_origin_t origin = { .flags = CRADLE_ORIGIN_F_CORE | CRADLE_ORIGIN_F_IN_BUFFER };
+  cradle_relay_t *r;
+  cradle_bd_t *bd;
+  int rv;
+
+  if ((bd = cradle_l2_bd_get (vm, bd_id, e)) == 0)
+    return -1;
+
+  if (bd->sid_rx == ~0)
+    {
+      if ((rv =
+	     cradle_relay_add (vm, bd->bd_index, L2_REMOTE_SHG, 0 /* is_flooded */, &bd->sid_rx)))
+	{
+	  bd->sid_rx = ~0;
+	  cradle_l2_bd_put (vm, bd);
+	  return l3_fail (e, CRADLE_STATUS_INTERNAL,
+			  "bridge domain %u: VPP did not make the interface for the frames of "
+			  "its SIDs, error %d",
+			  bd_id, rv);
+	}
+
+      cradle_relay_change_begin (vm);
+      r = cradle_relay_get (bd->sid_rx);
+      r->flags = CRADLE_RELAY_F_DROP;
+      cradle_relay_change_end (vm);
+      cradle_origin_set (vm, r->sw_if_index, &origin);
+    }
+
+  bd->n_sids++;
+  *bd_index = bd->bd_index;
+  *sw_if_index = cradle_relay_get (bd->sid_rx)->sw_if_index;
+  return 0;
+}
+
+void
+cradle_l2_sid_leave (vlib_main_t *vm, u32 bd_id)
+{
+  cradle_bd_t *bd = cradle_l2_bd_find (bd_id);
+
+  if (bd == 0 || bd->n_sids == 0)
+    return;
+
+  if (--bd->n_sids == 0)
+    {
+      cradle_relay_del (vm, bd->sid_rx);
+      bd->sid_rx = ~0;
+    }
+  cradle_l2_bd_put (vm, bd);
+}
+
+/* E-Tree: the frames which another router sent over with the label of the
+   leaves of this one under a label of the bridge domain. They come in at
+   an interface which says that a leaf sent them: a relay, which is one of
+   the bridge domain among those of the other routers and drops what it is
+   sent, which is nothing. There is one while the bridge domain has a label
+   and this router one for its leaves. */
+static void
+l2_bd_leaf_rx_update (vlib_main_t *vm, cradle_bd_t *bd)
+{
+  cradle_origin_t origin = { .flags = CRADLE_ORIGIN_F_CORE | CRADLE_ORIGIN_F_LEAF };
+  u32 label = bd->n_labels ? cradle_etree_leaf_label () : 0;
+  cradle_relay_t *r;
+  int rv;
+
+  if (bd->leaf_rx != ~0)
+    {
+      if (bd->leaf_rx_label == label)
+	return;
+      cradle_mpls_l2_set (vm, bd->bd_index, bd->leaf_rx_label, ~0);
+      cradle_relay_del (vm, bd->leaf_rx);
+      bd->leaf_rx = ~0;
+    }
+
+  if (label == 0)
+    return;
+
+  if ((rv = cradle_relay_add (vm, bd->bd_index, L2_REMOTE_SHG, 0 /* is_flooded */, &bd->leaf_rx)))
+    {
+      log_err ("bridge domain %u: VPP did not make the interface for the frames of the leaves, "
+	       "error %d",
+	       bd->id, rv);
+      bd->leaf_rx = ~0;
+      return;
+    }
+  bd->leaf_rx_label = label;
+
+  cradle_relay_change_begin (vm);
+  r = cradle_relay_get (bd->leaf_rx);
+  r->flags = CRADLE_RELAY_F_DROP;
+  cradle_relay_change_end (vm);
+
+  cradle_origin_set (vm, r->sw_if_index, &origin);
+  cradle_mpls_l2_set (vm, bd->bd_index, label, r->sw_if_index);
+}
+
+void
+cradle_l2_etree_label_changed (vlib_main_t *vm)
+{
+  cradle_l2_main_t *lm = &cradle_l2_main;
+  cradle_bd_t *bd;
+
+  pool_foreach (bd, lm->bds)
+    l2_bd_leaf_rx_update (vm, bd);
 }
 
 /*
@@ -1131,15 +1834,15 @@ cradle_l2_set_domain (vlib_main_t *vm, cradle_req_t *r)
 
   if (r->set_l2_domain.n_members == 0)
     {
-      if ((bd = l2_bd_find (r->set_l2_domain.bd)))
+      if ((bd = cradle_l2_bd_find (r->set_l2_domain.bd)))
 	{
 	  bd->n_members = 0;
-	  l2_bd_put (vm, bd);
+	  cradle_l2_bd_put (vm, bd);
 	}
       return;
     }
 
-  if ((bd = l2_bd_get (vm, r->set_l2_domain.bd, &e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, r->set_l2_domain.bd, &e)) == 0)
     {
       cradle_req_fail (r, e.status, e.msg);
       return;
@@ -1161,6 +1864,18 @@ cradle_l2_port_leave (vlib_main_t *vm, cradle_port_t *port)
   if (!port->is_l2)
     return;
 
+  /* while the port still says where it is */
+  {
+    int is_valid = sw_if_index < vec_len (lm->port_by_sw_if_index) &&
+		   lm->port_by_sw_if_index[sw_if_index] == port_index + 1 &&
+		   vnet_sw_interface_is_valid (vnm, sw_if_index);
+
+    cradle_es_port_leaves (vm, port, is_valid);
+    cradle_etree_port_leaves (vm, port, is_valid);
+    if (is_valid)
+      cradle_origin_clear (vm, sw_if_index);
+  }
+
   port->is_l2 = 0;
   lm->n_ports--;
 
@@ -1180,11 +1895,11 @@ cradle_l2_port_leave (vlib_main_t *vm, cradle_port_t *port)
 	}
     }
 
-  if ((bd = l2_bd_find (port->bd_id)))
+  if ((bd = cradle_l2_bd_find (port->bd_id)))
     {
       l2_fdb_port_gone (vm, bd, port_index);
       bd->n_ports--;
-      l2_bd_put (vm, bd);
+      cradle_l2_bd_put (vm, bd);
     }
 }
 
@@ -1204,7 +1919,7 @@ cradle_l2_port_join (vlib_main_t *vm, cradle_port_t *port, u32 sw_if_index, u32 
       return 0;
     }
 
-  if ((bd = l2_bd_get (vm, bd_id, e)) == 0)
+  if ((bd = cradle_l2_bd_get (vm, bd_id, e)) == 0)
     return -1;
 
   /* counted before the port leaves where it was, which may be here */
@@ -1219,7 +1934,7 @@ cradle_l2_port_join (vlib_main_t *vm, cradle_port_t *port, u32 sw_if_index, u32 
   if (rv)
     {
       bd->n_ports--;
-      l2_bd_put (vm, bd);
+      cradle_l2_bd_put (vm, bd);
       return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
 		      "%U cannot be a port of a bridge domain%s", format_vnet_sw_if_index_name, vnm,
 		      sw_if_index, rv == MODE_ERROR_ETH ? ": it is not an Ethernet interface" : "");
@@ -1233,6 +1948,9 @@ cradle_l2_port_join (vlib_main_t *vm, cradle_port_t *port, u32 sw_if_index, u32 
   port->sw_if_index = sw_if_index;
   port->bd_id = bd_id;
   port->vif = vif;
+
+  cradle_es_port_joined (vm, port);
+  cradle_etree_port_joined (vm, port);
   return 0;
 }
 
@@ -1277,7 +1995,7 @@ cradle_l2_flush_fdb (vlib_main_t *vm, cradle_req_t *r)
     }
   else if (bd_id)
     {
-      if ((bd = l2_bd_find (bd_id)))
+      if ((bd = cradle_l2_bd_find (bd_id)))
 	l2fib_flush_bd_mac (vm, bd->bd_index);
     }
   else
@@ -1645,17 +2363,22 @@ cradle_l2_dump (vlib_main_t *vm, cradle_req_t *r)
 	      cradle_l2_remote_t *rem = pool_elt_at_index (lm->remotes, f->remote);
 
 	      de->flags =
-		CRADLE_FDB_F_REMOTE |
-		(rem->key.kind == CRADLE_L2_REMOTE_VTEP ? CRADLE_FDB_F_VXLAN : CRADLE_FDB_F_MPLS);
+		CRADLE_FDB_F_REMOTE | (rem->key.kind == CRADLE_L2_REMOTE_VTEP ? CRADLE_FDB_F_VXLAN :
+				       rem->key.kind == CRADLE_L2_REMOTE_PE   ? CRADLE_FDB_F_MPLS :
+										0);
 	      de->has_gateway = 1;
 	      l3_mk_ip (&rem->key.addr, rem->key.is_ip6, 0, &de->gateway);
 	      de->label = rem->key.label;
 	    }
+	  else if (f->group != ~0)
+	    de->flags = CRADLE_FDB_F_REMOTE | CRADLE_FDB_F_ES;
 	  else
 	    {
 	      de->flags = CRADLE_FDB_F_STATIC;
 	      de->oif = pool_elt_at_index (cradle_l3_main.ports, f->port)->vif;
 	    }
+	  if (f->is_leaf)
+	    de->flags |= CRADLE_FDB_F_LEAF;
 	}
       i = 0;
     }
@@ -1720,7 +2443,9 @@ cradle_l2_add_stats (cradle_req_t *r)
     if (cradle_req_add_stat (r, stats[i].name, stats[i].value) < 0)
       return -1;
 
-  return 0;
+  if (cradle_es_add_stats (r) < 0)
+    return -1;
+  return cradle_etree_add_stats (r);
 }
 
 void
@@ -1748,6 +2473,9 @@ cradle_l2_show (vlib_main_t *vm)
       if (bd->n_labels)
 	s = format (s, ", %u labels at %U", bd->n_labels, format_vnet_sw_if_index_name, vnm,
 		    bd->label_sw_if_index);
+      if (bd->n_sids)
+	s = format (s, ", %u SIDs at %U", bd->n_sids, format_vnet_sw_if_index_name, vnm,
+		    cradle_relay_get (bd->sid_rx)->sw_if_index);
       vlib_cli_output (vm, "%v", s);
       vec_free (s);
 
@@ -1762,12 +2490,20 @@ cradle_l2_show (vlib_main_t *vm)
 	  else
 	    s = format (s, "no tunnel%s", rem->has_failed ? ", VPP refused it" : "");
 	  s = format (s, ", %u addresses%s", rem->n_fdb, rem->is_slot ? ", a slot" : "");
+	  if (rem->n_holds)
+	    s = format (s, ", of %u groups", rem->n_holds);
 	  if (rem->is_flooded)
 	    s = format (s, ", flooded to");
+	  if (rem->gate != ~0)
+	    s = format (s, ", flooded to through %U", format_vnet_sw_if_index_name, vnm,
+			cradle_relay_get (rem->gate)->sw_if_index);
 	  vlib_cli_output (vm, "%v", s);
 	  vec_free (s);
 	}
     }
+
+  cradle_es_show (vm);
+  cradle_etree_show (vm);
 }
 
 /* The addresses: what the client set, then what VPP learned. */
@@ -1790,9 +2526,13 @@ cradle_l2_show_fdb (vlib_main_t *vm)
       if (f->remote != ~0)
 	s = format (s, " at %U", format_l2_remote_key,
 		    &pool_elt_at_index (lm->remotes, f->remote)->key);
+      else if (f->group != ~0)
+	s = format (s, " at %U", format_cradle_es_group, f->group);
       else
 	s = format (s, " set at %U", format_vnet_sw_if_index_name, vnm,
 		    pool_elt_at_index (cradle_l3_main.ports, f->port)->sw_if_index);
+      if (f->is_leaf)
+	s = format (s, ", of a leaf");
       if (f->is_flood)
 	s = format (s, ", which names it for the flooded frames");
       else if (f->sw_if_index == ~0)
@@ -1819,7 +2559,8 @@ cradle_l2_is_empty (void)
   cradle_l2_main_t *lm = &cradle_l2_main;
 
   return pool_elts (lm->bds) == 0 && !lm->has_vtep_source[FIB_PROTOCOL_IP4] &&
-	 !lm->has_vtep_source[FIB_PROTOCOL_IP6];
+	 !lm->has_vtep_source[FIB_PROTOCOL_IP6] && cradle_es_is_empty () &&
+	 cradle_etree_is_empty ();
 }
 
 void
@@ -1827,6 +2568,7 @@ cradle_l2_flush (vlib_main_t *vm)
 {
   cradle_l2_main_t *lm = &cradle_l2_main;
   cradle_l2_remote_t *rem;
+  cradle_l2_peer_t *peer;
   u32 *unused = 0, *i;
   cradle_fdb_t *f;
   cradle_bd_t *bd;
@@ -1836,12 +2578,26 @@ cradle_l2_flush (vlib_main_t *vm)
   pool_free (lm->fdb);
   hash_free (lm->fdb_by_key);
 
+  /* the segments and their groups, which let go of everything at once */
+  cradle_es_flush (vm);
+  /* and what is said of leaves: the remotes below go, and the bridge
+     domains are told */
+  cradle_etree_flush (vm);
+  pool_foreach (bd, lm->bds)
+    l2_bd_leaf_rx_update (vm, bd);
+
   pool_foreach (rem, lm->remotes)
     {
+      rem->n_holds = 0;
       l2_remote_unrealize (vm, rem);
       cradle_l2_hash_unset (&lm->remote_by_key, &rem->key);
     }
   pool_free (lm->remotes);
+  lm->n_es_slots = 0;
+
+  pool_foreach (peer, lm->peers)
+    cradle_l2_hash_unset (&lm->peer_by_addr, &peer->addr);
+  pool_free (lm->peers);
 
   hash_free (lm->bd_id_by_vni);
   clib_memset (lm->has_vtep_source, 0, sizeof (lm->has_vtep_source));
@@ -1849,13 +2605,13 @@ cradle_l2_flush (vlib_main_t *vm)
   /* a bridge domain with ports stays until they have left it */
   pool_foreach (bd, lm->bds)
     {
-      bd->n_remotes = bd->n_fdb = bd->n_members = bd->vni = 0;
+      bd->n_remotes = bd->n_fdb = bd->n_members = bd->n_groups = bd->vni = 0;
       if (bd->n_ports == 0)
 	vec_add1 (unused, bd - lm->bds);
     }
 
   vec_foreach (i, unused)
-    l2_bd_put (vm, pool_elt_at_index (lm->bds, *i));
+    cradle_l2_bd_put (vm, pool_elt_at_index (lm->bds, *i));
   vec_free (unused);
 }
 
@@ -1880,9 +2636,13 @@ cradle_l2_sweep (vlib_main_t *vm, u16 epoch)
       f = pool_elt_at_index (lm->fdb, *i);
       bd = pool_elt_at_index (lm->bds, f->bd);
       l2_fdb_free (vm, bd, f);
-      l2_bd_put (vm, bd);
+      cradle_l2_bd_put (vm, bd);
       n++;
     }
+
+  /* the segments, and the routers of those the addresses are behind */
+  cradle_es_sweep (vm, epoch);
+  cradle_etree_sweep (vm, epoch);
 
   /* the slots */
   vec_reset_length (stale);
@@ -1893,11 +2653,11 @@ cradle_l2_sweep (vlib_main_t *vm, u16 epoch)
   vec_foreach (i, stale)
     {
       rem = pool_elt_at_index (lm->remotes, *i);
-      bd = l2_bd_find (rem->key.bd_id);
+      bd = cradle_l2_bd_find (rem->key.bd_id);
       rem->is_slot = 0;
       l2_remote_set_flood (vm, bd, rem);
       l2_remote_put (vm, bd, rem);
-      l2_bd_put (vm, bd);
+      cradle_l2_bd_put (vm, bd);
     }
 
   /* the VNIs, and the ports which were named */
@@ -1914,7 +2674,7 @@ cradle_l2_sweep (vlib_main_t *vm, u16 epoch)
       if (bd->vni && bd->vni_epoch != epoch)
 	l2_vni_unbind (vm, bd);
       else
-	l2_bd_put (vm, bd);
+	cradle_l2_bd_put (vm, bd);
     }
   vec_free (stale);
 
@@ -1946,6 +2706,8 @@ cradle_l2_epoch_restart (void)
   pool_foreach (bd, lm->bds)
     bd->vni_epoch = bd->members_epoch = 0;
   clib_memset (lm->vtep_source_epoch, 0, sizeof (lm->vtep_source_epoch));
+  cradle_es_epoch_restart ();
+  cradle_etree_epoch_restart ();
 }
 
 /*
@@ -1958,6 +2720,7 @@ cradle_l2_start (vlib_main_t *vm)
   cradle_l2_main_t *lm = &cradle_l2_main;
 
   lm->remote_by_key = hash_create_mem (0, sizeof (cradle_l2_remote_key_t), sizeof (uword));
+  lm->peer_by_addr = hash_create_mem (0, sizeof (ip46_address_t), sizeof (uword));
 
   /* looked up, not linked, as linux-cp is: the plugin loads without it */
   lm->vxlan_add_del_tunnel =

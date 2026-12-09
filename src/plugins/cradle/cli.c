@@ -6,6 +6,7 @@
 #include <cradle/cradle.h>
 #include <cradle/l2.h>
 #include <cradle/l3.h>
+#include <cradle/relay.h>
 #include <cradle/srv6.h>
 #include <cradle/xc.h>
 
@@ -92,6 +93,11 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (unformat (input, "fdb"))
     {
       cradle_l2_show_fdb (vm);
+      return 0;
+    }
+  if (unformat (input, "relays"))
+    {
+      cradle_relay_show (vm);
       return 0;
     }
 
@@ -190,6 +196,6 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 
 VLIB_CLI_COMMAND (show_cradle_command, static) = {
   .path = "show cradle",
-  .short_help = "show cradle [nexthops|ports|sids|l2|fdb]",
+  .short_help = "show cradle [nexthops|ports|sids|l2|fdb|relays]",
   .function = show_cradle_command_fn,
 };
