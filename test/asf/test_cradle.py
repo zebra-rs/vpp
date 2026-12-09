@@ -1,14 +1,62 @@
 #!/usr/bin/env python3
 """cradle plugin test"""
 
+import ipaddress
 import os
 import re
 import stat
+import struct
 import subprocess
 import unittest
 
 from config import config
 from asfframework import VppAsfTestCase, VppTestRunner
+
+
+def a6(addr):
+    return ipaddress.IPv6Address(addr).packed
+
+
+def ip6(src, dst, protocol, payload, hop_limit=64):
+    """an IPv6 packet, as bytes: no scapy here"""
+    head = struct.pack("!IHBB", 0x60000000, len(payload), protocol, hop_limit)
+    return head + a6(src) + a6(dst) + payload
+
+
+def srh(protocol, segments, left, last=None):
+    """a routing header with segments, which are in the order of the wire:
+    the last one to be visited first"""
+    last = len(segments) - 1 if last is None else last
+    head = struct.pack("!BBBBBBH", protocol, 2 * len(segments), 4, left, last, 0, 0)
+    return head + b"".join(a6(s) for s in segments)
+
+
+def udp():
+    return struct.pack("!HHHH", 1234, 5678, 16, 0) + bytes(8)
+
+
+def udp_to(sport, dport, payload):
+    return struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+
+
+def gtpu(teid, payload, flags=0x30, message=0xFF, optional=b""):
+    """a message of GTP-U, a packet of a tunnel unless said otherwise"""
+    head = struct.pack("!BBHI", flags, message, len(optional) + len(payload), teid)
+    return head + optional + payload
+
+
+def bfd_control(mine, yours):
+    """a control packet of BFD: version 1, up, to the session of the receiver"""
+    return struct.pack("!BBBBIIIII", 0x20, 0xC0, 3, 24, mine, yours, 300000, 300000, 0)
+
+
+def ip4(src, dst, payload, ttl=64):
+    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(payload), 0, 0, ttl, 17, 0)
+    head += ipaddress.IPv4Address(src).packed + ipaddress.IPv4Address(dst).packed
+    c = sum(struct.unpack("!10H", head))
+    c = (c & 0xFFFF) + (c >> 16)
+    c = ~(c + (c >> 16)) & 0xFFFF
+    return head[:10] + struct.pack("!H", c) + head[12:] + payload
 
 
 def find_client():
@@ -28,6 +76,9 @@ CLIENT = find_client()
 @unittest.skipUnless(CLIENT, "cradle plugin is not built, it needs grpc++")
 class TestCradle(VppAsfTestCase):
     """cradle gRPC server"""
+
+    n_sent = 0
+    has_interfaces = False
 
     extra_vpp_plugin_config = [
         "plugin cradle_plugin.so { enable }",
@@ -225,14 +276,10 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "131", "via", "10.255.0.31", "ifindex", "4242")
         self.refused(9, "route", "add", "10.130.0.0/24", "131")
 
-        # UNIMPLEMENTED: a nexthop into a tunnel is kept, a route cannot use it
-        self.ok("nexthop", "132", "via", "10.255.0.32", "gtp", "10.255.0.99")
-        self.refused(12, "route", "add", "10.130.0.0/24", "132")
-
         # INVALID_ARGUMENT is answered before the main thread sees the call
         self.refused(3, "route", "add", "10.130.0.0/33", "131")
 
-        self.assertEqual(self.stats()["rpc_failed"], failed + 4)
+        self.assertEqual(self.stats()["rpc_failed"], failed + 3)
         self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.130.0.0/24"))
 
     def test_labels(self):
@@ -270,6 +317,53 @@ class TestCradle(VppAsfTestCase):
 
         self.ok("route", "del", "10.171.0.0/24")
         self.ok("route", "del", "2001:db8:1720::/64")
+
+    def test_backup(self):
+        """a nexthop names its backup, and is used without one it cannot have"""
+        # The entry of a nexthop and its backup is one of two paths to a
+        # gateway on an interface, and there is no interface here: what is
+        # tested is that the nexthops are taken and used as they are. The
+        # entry itself is run with zebra-rs, in the BDD suite.
+        before = self.stats()
+        self.ok("nexthop", "181", "via", "10.255.0.81", "label", "1810")
+        self.ok("nexthop", "182", "via", "10.255.0.82", "backup", "181")
+        self.ok("route", "add", "10.181.0.0/24", "182")
+        show = self.vapi.cli("show cradle nexthops")
+        self.assertIn("nexthop 182: via 10.255.0.82 backup 181, 1 routes", show)
+        self.assertNotIn("in the FIB", show)
+        self.assertIn(
+            "0 with their backup in the FIB, 1 routes without one",
+            self.vapi.cli("show cradle"),
+        )
+        fib = self.vapi.cli("show ip fib 10.181.0.0/24")
+        self.assertIn("via 10.255.0.82", fib)
+        self.assertNotIn("fd00::", fib)
+        self.assertIn(
+            "nexthop 182 via '10.255.0.82' ifindex 0 flags 0 backup 181",
+            self.ok("dump", "nexthop"),
+        )
+
+        # a backup which is not set, and one with segments: the same
+        self.ok("nexthop", "183", "via", "10.255.0.83", "backup", "189")
+        self.ok("route", "add", "10.183.0.0/24", "183")
+        self.ok("nexthop", "184", "seg", "fcbb:bb18:4:e000::", "mode", "insert")
+        self.ok("nexthop", "185", "via", "2001:db8:185::1", "backup", "184")
+        self.ok("route", "add", "2001:db8:1850::/64", "185")
+        self.assertNotIn("fd00::", self.vapi.cli("show ip6 fib 2001:db8:1850::/64"))
+
+        # a label through such a nexthop has the one path
+        self.ok("ilm", "add", "18100", "182", "swap")
+        self.assertNotIn("pref=1", self.vapi.cli("show mpls fib 18100"))
+
+        after = self.stats()
+        self.assertEqual(after["routes_unprotected"], before["routes_unprotected"] + 3)
+        self.assertEqual(after["nexthop_pairs"], 0)
+        self.assertEqual(after["route_errors"], before["route_errors"])
+
+        self.ok("ilm", "del", "18100")
+        self.ok("route", "del", "10.181.0.0/24")
+        self.ok("route", "del", "10.183.0.0/24")
+        self.ok("route", "del", "2001:db8:1850::/64")
 
     def test_ilm(self):
         """an incoming label is swapped, popped, or popped into a table"""
@@ -396,12 +490,10 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("0 is not the id of a bridge domain", e)
         e = self.refused(3, "sid", "add", "fcbb:bb01:1:54::", "End.DX2")
         self.assertIn("End.DX2 is the SID of a cross-connect, and is set with it", e)
-        # UNIMPLEMENTED: a micro-SID with a table, a number which is no
-        # behaviour, a flavor VPP does not do
-        self.refused(12, "sid", "add", "fcbb:bb01:1:53::", "End", "psp", "usd")
-        self.refused(
-            12, "sid", "add", "fcbb:bb01:2::/48", "uN", "block", "32", "table", "1910"
-        )
+        # UNIMPLEMENTED: a number which is no behaviour, and the flavors of
+        # the last segment where the packet goes to a neighbour; see
+        # test_end for where they are done
+        self.refused(12, "sid", "add", "fcbb:bb01:1:53::", "uA.lib", "psp", "usd")
         self.refused(12, "sid", "add", "fcbb:bb01:1:51::", "99")
         # INVALID_ARGUMENT: a micro-SID which says no block, a SID to a
         # neighbour which names none; NOT_FOUND: a nexthop which was never set
@@ -427,7 +519,837 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(after["sids"], before["sids"])
         self.assertEqual(after["sid_dels"], before["sid_dels"] + 6)
         self.assertEqual(after["sid_dels_absent"], before["sid_dels_absent"] + 1)
-        self.assertEqual(after["sid_errors"], before["sid_errors"] + 9)
+        self.assertEqual(after["sid_errors"], before["sid_errors"] + 8)
+
+    def interfaces(self, up=True):
+        """the two interfaces which the packets of a test come in at and go
+        out of: pg0 and pg1, each with a neighbour"""
+        if not TestCradle.has_interfaces:
+            TestCradle.has_interfaces = True
+            for line in (
+                "create packet-generator interface pg0",
+                "create packet-generator interface pg1",
+                "set interface ip address pg0 2001:db8:f0::1/64",
+                "set interface ip address pg0 10.240.0.1/24",
+                "set interface ip address pg1 2001:db8:f1::1/64",
+                "set interface ip address pg1 10.241.0.1/24",
+            ):
+                self.vapi.cli(line)
+        for name in ("pg0", "pg1"):
+            self.vapi.cli(f"set interface state {name} {'up' if up else 'down'}")
+        if up:
+            # a neighbour goes with the state of its interface
+            self.vapi.cli("set ip neighbor pg1 2001:db8:f1::2 00:01:02:03:04:05")
+            self.vapi.cli("set ip neighbor pg1 10.241.0.2 00:01:02:03:04:05")
+
+    def sent(self, packet, node="ip6-input", want="cradle-srv6-end"):
+        """what VPP does with a packet which comes in at pg0: its trace from
+        the node which is asked for on"""
+        name = f"s{self.n_sent}"
+        TestCradle.n_sent += 1
+        self.vapi.cli("clear trace")
+        self.vapi.cli("trace add pg-input 10")
+        self.vapi.cli(
+            f"packet-generator new {{ name {name} limit 1 "
+            f"size {len(packet)}-{len(packet)} interface pg0 node {node} "
+            f"data {{ hex 0x{packet.hex()} }} }}"
+        )
+        self.vapi.cli(f"packet-generator enable-stream {name}")
+        trace = ""
+        for _ in range(50):
+            trace = self.vapi.cli("show trace")
+            if want in trace:
+                break
+            self.sleep(0.1)
+        self.vapi.cli(f"packet-generator delete {name}")
+        self.assertIn(want, trace)
+        return trace[trace.index(want) :]
+
+    def test_end(self):
+        """an endpoint does what the one of VPP does not: USP, USD, a table"""
+        host = "2001:db8:f0::2"
+        far = "2001:db8:f1::2"
+        self.interfaces()
+        for line in (
+            "ip route add fcbb:bb51::/32 via 2001:db8:f1::2 pg1",
+            "ip route add fcbb:bb52::/32 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+
+        # An End SID of VPP is one of VPP: nothing is asked which it does not
+        # do. With USP or USD it is one of the plugin.
+        sid = "fcbb:bb50:1::100"
+        self.ok("sid", "add", sid, "End", "psp")
+        self.assertIn("Behavior: \tEnd", self.vapi.cli("show sr localsids"))
+        self.assertNotIn("cradle.end", self.vapi.cli("show sr localsids"))
+        self.ok("sid", "add", sid, "End", "psp", "usp", "usd")
+        show = self.vapi.cli("show sr localsids")
+        self.assertIn("cradle.end", show)
+        self.assertIn("End, flavors psp usp usd", show)
+        self.assertIn(f"sid {sid}/128 End flavors 7 table 0", self.ok("dump", "srv6"))
+        self.assertIn("End psp usp usd", self.vapi.cli("show cradle sids"))
+
+        inner6 = ip6("2001:db8:aa::1", far, 17, udp())
+        inner4 = ip4("10.9.9.9", "10.241.0.2", udp())
+
+        # USD: the packet which is in one with no segment left is looked up,
+        # whether there is a routing header or not, IPv6 or IPv4
+        trace = self.sent(ip6(host, sid, 41, inner6))
+        self.assertIn("the last segment, the IPv6 packet in it is looked up", trace)
+        self.assertIn(f"UDP: 2001:db8:aa::1 -> {far}", trace)
+        self.assertIn("pg1-output", trace)
+        trace = self.sent(ip6(host, sid, 43, srh(4, [sid], 0) + inner4))
+        self.assertIn("the last segment, the IPv4 packet in it is looked up", trace)
+        self.assertIn("UDP: 10.9.9.9 -> 10.241.0.2", trace)
+        self.assertIn("pg1-output", trace)
+
+        # a segment is left: the next one, and with PSP the header goes with
+        # the last
+        trace = self.sent(ip6(host, sid, 43, srh(17, [far, sid], 1) + udp()))
+        self.assertIn(
+            f"the next segment, to {far}, 0 left, the routing header is taken off",
+            trace,
+        )
+        self.assertIn(f"UDP: {host} -> {far}", trace)
+        self.assertIn("pg1-output", trace)
+        trace = self.sent(
+            ip6(host, sid, 43, srh(17, [far, "fcbb:bb52:9::", sid], 2) + udp())
+        )
+        self.assertIn("the next segment, to fcbb:bb52:9::, 1 left", trace)
+        self.assertNotIn("taken off", trace)
+        self.assertIn(f"IPV6_ROUTE: {host} -> fcbb:bb52:9::", trace)
+
+        # USP: what is not a packet in a packet is for this router, which
+        # gets it without the routing header
+        trace = self.sent(ip6(host, sid, 43, srh(17, [sid], 0) + udp()))
+        self.assertIn(
+            "the packet is for this router, without its routing header", trace
+        )
+        self.assertIn("ip6-local", trace)
+        self.assertIn(f"UDP: {host} -> {sid}", trace)
+
+        # a routing header which does not have the segment it says is left
+        trace = self.sent(ip6(host, sid, 43, srh(17, [sid], 3) + udp()))
+        self.assertIn("the routing header does not have the next segment", trace)
+        self.assertIn("error-drop", trace)
+        self.assertIn("Bad traffic:  \t[1 packets", self.vapi.cli("show sr localsids"))
+
+        # A micro-SID with a table. One with another behind it is shifted
+        # out as ever; the last one has the next segment looked up in its
+        # table, where nothing is.
+        usid = "fcbb:bb51:1::"
+        self.ok("sid", "add", f"{usid}/48", "uN", "block", "32", "table", "510", "psp")
+        show = self.vapi.cli("show sr localsids")
+        self.assertIn(
+            "uN, a micro-SID of 16 bits behind a block of 32, table 510", show
+        )
+        trace = self.sent(ip6(host, "fcbb:bb51:1:2:3::", 17, udp()))
+        self.assertIn("the next micro-SID, to fcbb:bb51:2:3::", trace)
+        self.assertNotIn("table 510", trace)
+        self.assertIn("pg1-output", trace)
+        trace = self.sent(ip6(host, usid, 43, srh(17, [far, usid], 1) + udp()))
+        self.assertIn(
+            f"the next segment, to {far}, 0 left, the routing header is taken off, "
+            "in table 510",
+            trace,
+        )
+        self.assertIn("ip6-drop", trace)
+        self.assertNotIn("pg1-output", trace)
+        # the table is the SID's while it is there
+        self.assertIn("table 510", self.vapi.cli("show cradle sids"))
+
+        # UNIMPLEMENTED: USP and USD of a SID which is not such an endpoint
+        self.refused(
+            12, "sid", "add", "fcbb:bb50:1::102", "End.DT6", "table", "510", "usd"
+        )
+
+        self.ok("sid", "del", sid)
+        self.ok("sid", "del", f"{usid}/48")
+        self.assertNotIn("cradle.end", self.vapi.cli("show sr localsids"))
+
+    def test_end_replace(self):
+        """REPLACE-C-SID: the next C-SID is taken out of a container"""
+        # after test_end, which made the routes
+        self.interfaces()
+        host = "2001:db8:f0::2"
+        far = "2001:db8:f1::2"
+        sid = "fcbb:bb52:1:1:40::"
+        self.ok(
+            "sid",
+            "add",
+            f"{sid}/80",
+            "End.Replace",
+            "block",
+            "48",
+            "node",
+            "16",
+            "fun",
+            "16",
+            "arg",
+            "48",
+            "psp",
+            "usd",
+        )
+        self.assertIn(
+            "End with REPLACE-C-SID, a C-SID of 32 bits behind a block of 48, "
+            "flavors psp usd",
+            self.vapi.cli("show sr localsids"),
+        )
+        self.assertIn("C-SID 32 bits psp usd", self.vapi.cli("show cradle sids"))
+
+        # a container of four: 4:44 is visited first, then 3:43, then 2:42
+        box = "0:0:2:42:3:43:4:44"
+
+        # The address says place 0: its container is done. The next one is
+        # that of the next entry, begun at its end.
+        trace = self.sent(ip6(host, sid, 43, srh(17, [box], 1, 0) + udp()))
+        self.assertIn("the next C-SID, to fcbb:bb52:1:4:44::3, 0 left", trace)
+        self.assertNotIn("taken off", trace)
+        self.assertIn("pg1-output", trace)
+        # place 3: the C-SID before it in the container
+        trace = self.sent(ip6(host, f"{sid}3", 43, srh(17, [box], 0, 0) + udp()))
+        self.assertIn("the next C-SID, to fcbb:bb52:1:3:43::2, 0 left", trace)
+        self.assertNotIn("taken off", trace)
+        # place 2: the last C-SID of the last container, where PSP takes the
+        # routing header off
+        trace = self.sent(ip6(host, f"{sid}2", 43, srh(17, [box], 0, 0) + udp()))
+        self.assertIn(
+            "the next C-SID, to fcbb:bb52:1:2:42::1, 0 left, "
+            "the routing header is taken off",
+            trace,
+        )
+        self.assertIn(f"UDP: {host} -> fcbb:bb52:1:2:42::1", trace)
+
+        # a container which ends early, with an entry behind it: that is a
+        # whole address
+        short = "0:0:0:0:3:43:4:44"
+        trace = self.sent(
+            ip6(host, f"{sid}2", 43, srh(17, ["fcbb:bb52:7::1", short], 1) + udp())
+        )
+        self.assertIn("the next segment, to fcbb:bb52:7::1, 0 left", trace)
+        self.assertIn("the routing header is taken off", trace)
+        # and with none behind it: that was the last segment
+        trace = self.sent(ip6(host, f"{sid}2", 43, srh(17, [short], 0, 0) + udp()))
+        self.assertIn("the last segment, the packet is for this router", trace)
+        self.assertNotIn("without its routing header", trace)
+        # USD, as of any endpoint
+        inner = ip6("2001:db8:aa::1", far, 17, udp())
+        trace = self.sent(ip6(host, sid, 41, inner))
+        self.assertIn("the last segment, the IPv6 packet in it is looked up", trace)
+        self.assertIn("pg1-output", trace)
+
+        # a container of eight C-SIDs of 16 bits
+        self.ok(
+            "sid",
+            "add",
+            "fcbb:bb52:2:50::/64",
+            "End.Replace",
+            "block",
+            "48",
+            "node",
+            "8",
+            "fun",
+            "8",
+        )
+        box = "1:2:3:4:5:6:7:8"
+        trace = self.sent(
+            ip6(host, "fcbb:bb52:2:50::5", 43, srh(17, [box], 0, 0) + udp())
+        )
+        self.assertIn("the next C-SID, to fcbb:bb52:2:5::4, 0 left", trace)
+
+        # a routing header which is too short for a container
+        trace = self.sent(
+            ip6(
+                host,
+                f"{sid}1",
+                43,
+                struct.pack("!BBBBBBH", 17, 0, 4, 1, 0, 0, 0) + udp(),
+            )
+        )
+        self.assertIn("the routing header does not have the next segment", trace)
+
+        # INVALID_ARGUMENT: a C-SID which is neither 16 nor 32 bits, a block
+        # which does not end at a byte. NOT_FOUND: no neighbour, and
+        # FAILED_PRECONDITION: no linux-cp, for the one with an adjacency
+        self.refused(
+            3,
+            "sid",
+            "add",
+            "fcbb:bb52:3::/64",
+            "End.Replace",
+            "block",
+            "48",
+            "node",
+            "16",
+            "fun",
+            "8",
+        )
+        self.refused(
+            3,
+            "sid",
+            "add",
+            "fcbb:bb52:3::/64",
+            "End.Replace",
+            "block",
+            "44",
+            "node",
+            "16",
+            "fun",
+            "16",
+        )
+        self.refused(
+            5,
+            "sid",
+            "add",
+            "fcbb:bb52:3::/80",
+            "End.X.Replace",
+            "block",
+            "48",
+            "node",
+            "16",
+            "fun",
+            "16",
+            "nexthop",
+            "5299",
+        )
+
+        self.ok("sid", "del", f"{sid}/80")
+        self.ok("sid", "del", "fcbb:bb52:2:50::/64")
+        self.assertNotIn("cradle.end", self.vapi.cli("show sr localsids"))
+        for line in (
+            "ip route del fcbb:bb51::/32 via 2001:db8:f1::2 pg1",
+            "ip route del fcbb:bb52::/32 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+        self.interfaces(up=False)
+
+    def test_end_m(self):
+        """End.M: the packet of a router which is protected is sent on as it would"""
+        self.interfaces()
+        host, pe = "2001:db8:f0::2", "2001:db8:aa::1"
+        ctx, table = "1291845632", "1930"
+        sid = "fcbb:bb53:4:1::"
+        service = "fcbb:bb53:3:e000::"
+        before = self.stats()
+        for line in (
+            f"ip table add {table}",
+            f"ip6 table add {table}",
+            f"ip route add table {table} 10.77.0.0/16 via 10.241.0.2 pg1",
+            f"ip route add table {table} 2001:db8:77::/48 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+
+        # The table of the SID is no table: it names the mirror routes which
+        # are those of the SID.
+        self.ok("sid", "add", sid, "End.M", "table", ctx)
+        self.ok("mirror", "add", ctx, "fcbb:bb53:3::/48", "End.DT46", "table", table)
+        self.ok("mirror", "add", ctx, "fcbb:bb53:9::/48", "End.DT4", "table", table)
+        self.ok("mirror", "add", "7", "fcbb:bb53:3::/48", "End.DT6")
+        self.assertIn(
+            f"End.M, the mirror routes of context {ctx}",
+            self.vapi.cli("show sr localsids"),
+        )
+        shown = self.vapi.cli("show cradle sids")
+        self.assertIn(f"SID {sid}/128 End.M context {ctx}", shown)
+        self.assertIn(
+            f"mirror route context {ctx} fcbb:bb53:3::/48 End.DT46 table {table}", shown
+        )
+        self.assertIn("mirror route context 7 fcbb:bb53:3::/48 End.DT6 table 0", shown)
+        self.assertIn(
+            f"sid {sid}/128 End.M flavors 0 table {ctx}", self.ok("dump", "srv6")
+        )
+        self.assertIn("3 mirror routes in 2 contexts", self.vapi.cli("show cradle"))
+        mid = self.stats()
+        self.assertEqual(mid["mirror_routes"], before["mirror_routes"] + 3)
+
+        inner4 = ip4("10.9.9.9", "10.77.1.1", udp())
+        inner6 = ip6("2001:db8:1::1", "2001:db8:77::5", 17, udp())
+
+        # What comes to the SID has the packet to the router which is down in
+        # it, and that has the packet of the VRF in it.
+        trace = self.sent(ip6(host, sid, 41, ip6(pe, service, 4, inner4)))
+        self.assertIn(
+            f"to {service}, is looked up in the mirror routes of context {ctx}", trace
+        )
+        self.assertIn(
+            f"cradle-srv6-mirror: context {ctx}, the IPv4 packet in it is looked up "
+            f"in table {table}",
+            trace,
+        )
+        self.assertIn("pg1-output", trace)
+        # the same with routing headers which have no segment left
+        trace = self.sent(
+            ip6(
+                host,
+                sid,
+                43,
+                srh(41, [sid], 0)
+                + ip6(pe, service, 43, srh(41, [service], 0) + inner6),
+            )
+        )
+        self.assertIn(f"the IPv6 packet in it is looked up in table {table}", trace)
+        self.assertIn("pg1-output", trace)
+
+        # a SID nobody mirrors, a family the mirror route is not of
+        trace = self.sent(ip6(host, sid, 41, ip6(pe, "fcbb:bb53:8::", 4, inner4)))
+        self.assertNotIn("cradle-srv6-mirror", trace)
+        self.assertNotIn("pg1-output", trace)
+        trace = self.sent(ip6(host, sid, 41, ip6(pe, "fcbb:bb53:9::", 41, inner6)))
+        self.assertIn("protocol 41, is not of the mirror route", trace)
+        self.assertNotIn("pg1-output", trace)
+        # End.M is the last segment, and what is in the packet is IPv6
+        trace = self.sent(
+            ip6(host, sid, 43, srh(41, ["fcbb:bb53:5::", sid], 1) + ip6(pe, service, 4, inner4))
+        )  # fmt: skip
+        self.assertIn("End.M is not the last segment", trace)
+        trace = self.sent(ip6(host, sid, 4, inner4))
+        self.assertIn("no IPv6 packet is in the one to End.M", trace)
+
+        # set again as it is, and as something else
+        self.ok("mirror", "add", ctx, "fcbb:bb53:3::/48", "End.DT46", "table", table)
+        self.ok("mirror", "add", ctx, "fcbb:bb53:9::/48", "End.DT6", "table", table)
+        trace = self.sent(ip6(host, sid, 41, ip6(pe, "fcbb:bb53:9::", 41, inner6)))
+        self.assertIn(f"the IPv6 packet in it is looked up in table {table}", trace)
+        self.assertEqual(self.stats()["mirror_routes"], mid["mirror_routes"])
+
+        # what is done with the packet is what a SID of a VRF does
+        self.refused(3, "mirror", "add", "7", "fcbb:bb53:3::/48", "End.X")
+        self.refused(3, "mirror", "add", "7", "fcbb:bb53:3::/48", "End.DT6", "table", "4294967295")  # fmt: skip
+        self.refused(3, "mirror", "add", "7", "fcbb:bb53:3::/129", "End.DT6")
+        self.refused(3, "mirror", "add", "7", "10.0.0.0/8", "End.DT4")
+
+        # The mirror routes stay without the SID, and go one by one. One
+        # which is not there is deleted without an error.
+        self.ok("sid", "del", sid)
+        self.assertEqual(self.stats()["mirror_routes"], mid["mirror_routes"])
+        self.ok("mirror", "del", ctx, "fcbb:bb53:3::/48")
+        self.ok("mirror", "del", ctx, "fcbb:bb53:3::/48")
+        self.ok("mirror", "del", ctx, "fcbb:bb53:9::/48")
+        self.ok("mirror", "del", "7", "fcbb:bb53:3::/48")
+        self.assertNotIn("mirror route", self.vapi.cli("show cradle sids"))
+        self.assertIn("0 mirror routes in 0 contexts", self.vapi.cli("show cradle"))
+        after = self.stats()
+        self.assertEqual(after["mirror_routes"], before["mirror_routes"])
+        self.assertEqual(after["mirror_route_adds"], before["mirror_route_adds"] + 5)
+        self.assertEqual(after["mirror_route_dels"], before["mirror_route_dels"] + 3)
+        self.assertEqual(
+            after["mirror_route_errors"], before["mirror_route_errors"] + 2
+        )
+        for line in (
+            f"ip route del table {table} 10.77.0.0/16 via 10.241.0.2 pg1",
+            f"ip route del table {table} 2001:db8:77::/48 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+        self.interfaces(up=False)
+
+    def test_end_replicate(self):
+        """End.Replicate: a copy of the packet goes to each branch of the segment"""
+        self.interfaces()
+        host = "2001:db8:f0::2"
+        seg, bud = "fcbb:bb54:b::5", "fcbb:bb54:1::100"
+        inner = ip6("2001:db8:1::1", "2001:db8:f1::2", 17, udp())
+        before = self.stats()
+        self.vapi.cli("ip route add fcbb:bb55::/32 via 2001:db8:f1::2 pg1")
+
+        # the SID alone replicates to nobody
+        self.ok("sid", "add", seg, "End.Replicate")
+        self.assertIn("End.Replicate", self.vapi.cli("show sr localsids"))
+        trace = self.sent(ip6(host, seg, 41, inner))
+        self.assertIn("copies go to the branches of the replication segment", trace)
+        self.assertIn(f"segment {seg}, which is not set", trace)
+
+        # Two routers further down, and this one, which is a leaf as well:
+        # the copy to itself is to a SID of its own.
+        self.ok("sid", "add", bud, "End", "usd")
+        self.ok(
+            "replseg", "set", seg, "threshold", "3",
+            "to", "fcbb:bb55:1::100", "to", "fcbb:bb55:2::100", "to", bud, "local",
+        )  # fmt: skip
+        shown = self.vapi.cli("show cradle sids")
+        self.assertIn(f"SID {seg}/128 End.Replicate", shown)
+        self.assertIn(f"replication segment {seg}, not with a hop limit under 3", shown)
+        self.assertIn("  to fcbb:bb55:2::100", shown)
+        self.assertIn(f"  to {bud}, of this router", shown)
+        self.assertIn(f"sid {seg}/128 End.Replicate", self.ok("dump", "srv6"))
+        self.assertIn("1 replication segments", self.vapi.cli("show cradle"))
+
+        # only the destination is another in a copy
+        trace = self.sent(ip6(host, seg, 41, inner))
+        self.assertEqual(trace.count("cradle-srv6-replicate: segment"), 3)
+        for sid in ("fcbb:bb55:1::100", "fcbb:bb55:2::100"):
+            self.assertIn(f"segment {seg}, a copy to {sid}\n", trace)
+            self.assertIn(f"IPV6: {host} -> {sid}", trace)
+        self.assertIn(f"a copy to {bud}, of this router", trace)
+        self.assertIn("the last segment, the IPv6 packet in it is looked up", trace)
+        self.assertEqual(trace.count("pg1-output"), 3)
+
+        # not with a hop limit under that of the segment, and never with 1
+        trace = self.sent(ip6(host, seg, 41, inner, hop_limit=2))
+        self.assertIn(f"segment {seg}, the hop limit is too low", trace)
+        self.assertNotIn("pg1-output", trace)
+        trace = self.sent(ip6(host, seg, 41, inner, hop_limit=3))
+        self.assertEqual(trace.count("pg1-output"), 3)
+
+        # set again: the branches are those said last
+        self.ok("replseg", "set", seg, "to", "fcbb:bb55:3::100")
+        trace = self.sent(ip6(host, seg, 41, inner, hop_limit=2))
+        self.assertEqual(trace.count("cradle-srv6-replicate: segment"), 1)
+        self.assertIn("a copy to fcbb:bb55:3::100", trace)
+        self.assertEqual(self.stats()["repl_segs"], before["repl_segs"] + 1)
+
+        # Two segments which name each other: the packet is not copied for
+        # ever.
+        a, b = "fcbb:bb54:b::7", "fcbb:bb54:b::8"
+        self.ok("sid", "add", a, "End.Replicate")
+        self.ok("sid", "add", b, "End.Replicate")
+        self.ok("replseg", "set", a, "to", b, "to", "fcbb:bb55:7::1")
+        self.ok("replseg", "set", b, "to", a, "to", "fcbb:bb55:8::1")
+        trace = self.sent(ip6(host, a, 41, inner))
+        self.assertIn("the packet was copied 4 times here", trace)
+        self.assertEqual(trace.count("pg1-output"), 4)
+
+        # A branch is not the segment, a nexthop is one which is set and has
+        # a neighbour, and a SID replicates as a whole.
+        self.refused(3, "replseg", "set", seg, "to", seg)
+        self.refused(
+            5, "replseg", "set", seg, "to", "fcbb:bb55:1::100", "nexthop", "5499"
+        )
+        self.ok("nexthop", "5498", "via", "2001:db8:f1::2")
+        self.refused(
+            3, "replseg", "set", seg, "to", "fcbb:bb55:1::100", "nexthop", "5498"
+        )
+        self.refused(3, "replseg", "set", seg, "to", bud, "nexthop", "5498", "local")
+        many = [x for n in range(33) for x in ("to", f"fcbb:bb55:{n + 1:x}::1")]
+        self.refused(3, "replseg", "set", seg, *many)
+        self.refused(3, "replseg", "set", "10.0.0.1", "to", bud)
+        self.refused(3, "sid", "add", "fcbb:bb54:c::/64", "End.Replicate")
+        # what was refused changed nothing
+        trace = self.sent(ip6(host, seg, 41, inner))
+        self.assertIn("a copy to fcbb:bb55:3::100", trace)
+
+        # the segment goes, the SID stays; one which is not there is deleted
+        self.ok("replseg", "del", seg)
+        self.ok("replseg", "del", seg)
+        self.ok("replseg", "del", a)
+        self.ok("replseg", "del", b)
+        self.assertNotIn("replication segment", self.vapi.cli("show cradle sids"))
+        for sid in (seg, a, b, bud):
+            self.ok("sid", "del", sid)
+        after = self.stats()
+        self.assertEqual(after["repl_segs"], before["repl_segs"])
+        self.assertEqual(after["repl_seg_sets"], before["repl_seg_sets"] + 4)
+        self.assertEqual(after["repl_seg_dels"], before["repl_seg_dels"] + 3)
+        self.assertEqual(after["repl_seg_errors"], before["repl_seg_errors"] + 4)
+        self.vapi.cli("ip route del fcbb:bb55::/32 via 2001:db8:f1::2 pg1")
+        self.interfaces(up=False)
+
+    def test_gtp(self):
+        """GTP-U: a nexthop puts a packet in a tunnel, a tunnel which comes in is taken off"""
+        self.interfaces()
+        host, host6 = "10.240.0.2", "2001:db8:f0::2"
+        table = "1940"
+        before = self.stats()
+
+        # A tunnel to send in is a nexthop. Without an interface the packet of
+        # the tunnel is looked up.
+        self.ok("nexthop", "5601", "gtp", "10.241.0.2", "gtp-src", "10.241.0.1", "teid", "1000")  # fmt: skip
+        self.ok(
+            "nexthop", "5602", "gtp", "2001:db8:f1::2", "gtp-src", "2001:db8:f1::1",
+            "teid", "2000",
+        )  # fmt: skip
+        self.ok("route", "add", "10.88.0.0/24", "5601")
+        self.ok("route", "add", "2001:db8:88::/64", "5601")
+        self.ok("route", "add", "10.89.0.0/24", "5602")
+        shown = self.vapi.cli("show cradle gtp")
+        self.assertIn(
+            "nexthop 5601: GTP-U TEID 1000 from 10.241.0.1 to 10.241.0.2, looked up",
+            shown,
+        )
+        self.assertIn("TEID 2000 from 2001:db8:f1::1 to 2001:db8:f1::2", shown)
+        self.assertIn(
+            "cradle-gtp-encap: GTP-U TEID 1000",
+            self.vapi.cli("show ip fib table 0 10.88.0.0/24"),
+        )
+        mid = self.stats()
+        self.assertEqual(mid["gtp_nexthops"], before["gtp_nexthops"] + 2)
+
+        # IPv4 in IPv4: a TTL of 64, the ports of GTP-U and no checksum, a
+        # packet of the tunnel with no optional field
+        trace = self.sent(
+            ip4(host, "10.88.0.9", udp()), node="ip4-input", want="cradle-gtp-encap"
+        )
+        self.assertIn(
+            "nexthop 5601, 36 bytes in the tunnel to 10.241.0.2 TEID 1000, "
+            "which is looked up",
+            trace,
+        )
+        self.assertIn("ip4-rewrite", trace)
+        self.assertIn("4500004800000000401164c10af100010af1", trace)
+        self.assertIn("0002086808680034000030ff0024000003e84500", trace)
+        self.assertIn("pg1-output", trace)
+        # IPv6 in IPv4
+        trace = self.sent(
+            ip6(host6, "2001:db8:88::9", 17, udp()), want="cradle-gtp-encap"
+        )
+        self.assertIn("nexthop 5601, 56 bytes in the tunnel to 10.241.0.2", trace)
+        self.assertIn("086808680048000030ff0038000003e86000", trace)
+        # IPv4 in IPv6: a hop limit of 64
+        trace = self.sent(
+            ip4(host, "10.89.0.9", udp()), node="ip4-input", want="cradle-gtp-encap"
+        )
+        self.assertIn("in the tunnel to 2001:db8:f1::2 TEID 2000", trace)
+        self.assertIn("ip6-rewrite", trace)
+        self.assertIn("6000000000341140", trace)
+        self.assertIn("086808680034000030ff", trace)
+        self.assertIn("0024000007d04500", trace)
+
+        # the nexthop set again: the routes go through the tunnel it is now
+        self.ok("nexthop", "5601", "gtp", "10.241.0.2", "gtp-src", "10.241.0.1", "teid", "1001")  # fmt: skip
+        trace = self.sent(
+            ip4(host, "10.88.0.9", udp()), node="ip4-input", want="cradle-gtp-encap"
+        )
+        self.assertIn("TEID 1001", trace)
+        self.assertEqual(self.stats()["gtp_nexthops"], mid["gtp_nexthops"])
+
+        # Both ends are needed, and are of one family. A tunnel has no labels
+        # and no segments, and no label is swapped into one.
+        self.refused(3, "nexthop", "5603", "gtp", "10.241.0.2", "teid", "3")
+        self.refused(
+            3,
+            "nexthop",
+            "5603",
+            "gtp",
+            "10.241.0.2",
+            "gtp-src",
+            "2001:db8::1",
+            "teid",
+            "3",
+        )
+        self.refused(
+            3, "nexthop", "5603", "gtp", "10.241.0.2", "gtp-src", "10.241.0.1",
+            "label", "100",
+        )  # fmt: skip
+        self.refused(3, "ilm", "add", "56000", "5601", "swap")
+        # an interface which is not one: the nexthop is kept, and is not used
+        self.refused(
+            9, "nexthop", "5604", "via", "10.241.0.2", "ifindex", "4242",
+            "gtp", "10.241.0.2", "gtp-src", "10.241.0.1", "teid", "3",
+        )  # fmt: skip
+        self.assertIn(
+            "did not take its GTP-U tunnel",
+            self.refused(9, "route", "add", "10.90.0.0/24", "5604"),
+        )
+        self.assertIn(
+            "nexthop 5604: a GTP-U tunnel, which VPP did not take",
+            self.vapi.cli("show cradle gtp"),
+        )
+
+        # A tunnel which comes in: to an address of this router, with a TEID.
+        for line in (
+            f"ip table add {table}",
+            f"ip6 table add {table}",
+            f"ip route add table {table} 10.77.0.0/16 via 10.241.0.2 pg1",
+            f"ip route add table {table} 2001:db8:77::/48 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+        self.ok("pdr", "add", "10.240.0.1", "3000", "table", table)
+        self.ok("pdr", "add", "2001:db8:f0::1", "4000", "table", table)
+        # one which is only for what comes in at an interface of a table
+        self.ok("pdr", "add", "10.240.0.1", "3001", "table", table, "match", table)
+        shown = self.vapi.cli("show cradle gtp")
+        self.assertIn(
+            f"tunnel to 10.240.0.1 TEID 3000 in table 0: looked up in table {table}",
+            shown,
+        )
+        self.assertIn(f"tunnel to 10.240.0.1 TEID 3001 in table {table}:", shown)
+        ports = self.vapi.cli("show udp ports")
+        self.assertIn("cradle-gtp4-decap", ports)
+        self.assertIn("cradle-gtp6-decap", ports)
+        self.assertEqual(self.stats()["gtp_pdrs"], before["gtp_pdrs"] + 3)
+
+        inner4 = ip4("10.9.9.9", "10.77.1.1", udp())
+        inner6 = ip6("2001:db8:1::1", "2001:db8:77::5", 17, udp())
+
+        def tunnel(message, dst="10.240.0.1"):
+            return ip4(host, dst, udp_to(2152, 2152, message))
+
+        def taken(packet, want="cradle-gtp4-decap", node="ip4-input"):
+            return self.sent(packet, node=node, want=want)
+
+        trace = taken(tunnel(gtpu(3000, inner4)))
+        self.assertIn(
+            "the tunnel to 10.240.0.1 TEID 3000, the IPv4 packet in it is looked up "
+            f"in table {table}",
+            trace,
+        )
+        self.assertIn("pg1-output", trace)
+        # with a sequence number and an extension header, that of a PDU session
+        session = bytes([0, 0, 0, 0x85, 1, 0x10, 9, 0])
+        trace = taken(tunnel(gtpu(3000, inner6, flags=0x34, optional=session)))
+        self.assertIn(f"the IPv6 packet in it is looked up in table {table}", trace)
+        self.assertIn("pg1-output", trace)
+        trace = taken(
+            ip6(host6, "2001:db8:f0::1", 17, udp_to(2152, 2152, gtpu(4000, inner4))),
+            want="cradle-gtp6-decap",
+            node="ip6-input",
+        )
+        self.assertIn("the tunnel to 2001:db8:f0::1 TEID 4000, the IPv4 packet", trace)
+        self.assertIn("pg1-output", trace)
+
+        # What is no packet of a tunnel which is set goes where a packet to
+        # a port nobody has goes: to Linux, when linux-cp is there.
+        for message in (
+            gtpu(3999, inner4),
+            # comes in at an interface of the default table
+            gtpu(3001, inner4),
+        ):
+            trace = taken(tunnel(message))
+            self.assertIn("which is not set", trace)
+            self.assertIn("ip4-punt", trace)
+        # an Echo Request
+        trace = taken(tunnel(gtpu(0, bytes(4), flags=0x32, message=1)))
+        self.assertIn("not a packet of a tunnel", trace)
+        self.assertIn("ip4-punt", trace)
+        # what cannot be sent on is dropped
+        trace = taken(tunnel(gtpu(3000, ip4("10.9.9.9", "10.77.1.1", udp(), ttl=0))))
+        self.assertIn("is no IP packet which can be sent on", trace)
+        long = bytes([0, 0, 0, 0x85, 9, 0x10, 9, 0])
+        trace = taken(tunnel(gtpu(3000, b"", flags=0x34, optional=long)))
+        self.assertIn("the header of GTP-U does not end in the packet", trace)
+
+        self.refused(3, "pdr", "add", "10.240.0.1", "3002", "table", "4294967295")
+        self.refused(3, "pdr", "add", "nothing", "3002")
+
+        # The tunnels go, and the port with the last one. One which is not
+        # there is deleted without an error.
+        self.ok("pdr", "del", "10.240.0.1", "3000")
+        self.ok("pdr", "del", "10.240.0.1", "3000")
+        self.ok("pdr", "del", "10.240.0.1", "3001", "match", table)
+        self.assertNotIn("cradle-gtp4-decap", self.vapi.cli("show udp ports"))
+        self.assertIn("cradle-gtp6-decap", self.vapi.cli("show udp ports"))
+        self.ok("pdr", "del", "2001:db8:f0::1", "4000")
+        self.assertNotIn("cradle-gtp", self.vapi.cli("show udp ports"))
+        for prefix in ("10.88.0.0/24", "2001:db8:88::/64", "10.89.0.0/24"):
+            self.ok("route", "del", prefix)
+        after = self.stats()
+        self.assertEqual(after["gtp_pdrs"], before["gtp_pdrs"])
+        self.assertEqual(after["gtp_pdr_adds"], before["gtp_pdr_adds"] + 3)
+        self.assertEqual(after["gtp_pdr_dels"], before["gtp_pdr_dels"] + 3)
+        self.assertEqual(after["gtp_pdr_errors"], before["gtp_pdr_errors"] + 1)
+        self.assertEqual(after["gtp_nexthop_errors"], before["gtp_nexthop_errors"] + 1)
+        for line in (
+            f"ip route del table {table} 10.77.0.0/16 via 10.241.0.2 pg1",
+            f"ip route del table {table} 2001:db8:77::/48 via 2001:db8:f1::2 pg1",
+        ):
+            self.vapi.cli(line)
+        self.interfaces(up=False)
+
+    def bfd_watch(self, events, seconds):
+        """a client which waits for so many sessions to go down"""
+        return subprocess.Popen(
+            [CLIENT, self.socket(), "bfd", "watch", str(events), str(seconds)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    def test_bfd(self):
+        """BFD: a session whose control packets do not come is told to who watches"""
+        self.interfaces()
+        host, host6 = "10.240.0.2", "2001:db8:f0::2"
+        discr = 5701
+        before = self.stats()
+
+        def control(ttl=255):
+            return ip4(
+                host, "10.240.0.1", udp_to(49152, 3784, bfd_control(900, discr)), ttl
+            )
+
+        self.ok("bfd", "detect", str(discr), "1000000")
+        self.assertIn(
+            f"session {discr}: down after 1000000 us without a control packet, 0 seen, "
+            "none yet",
+            self.vapi.cli("show cradle bfd"),
+        )
+        ports = self.vapi.cli("show udp ports")
+        self.assertIn("cradle-bfd-control4", ports)
+        self.assertIn("cradle-bfd-control6", ports)
+
+        # nothing goes down before the first packet came
+        watch = self.bfd_watch(1, 20)
+        for _ in range(50):
+            if self.stats()["bfd_watchers"] == before["bfd_watchers"] + 1:
+                break
+            self.sleep(0.1)
+        self.assertEqual(self.stats()["bfd_watchers"], before["bfd_watchers"] + 1)
+        self.assertEqual(self.stats()["bfd_detect_downs"], before["bfd_detect_downs"])
+
+        # A control packet is seen and goes on to where it went without the
+        # plugin: to Linux, where the session is.
+        trace = self.sent(control(), node="ip4-input", want="cradle-bfd-control4")
+        self.assertIn("ip4-punt", trace)
+        self.assertIn(", 1 seen", self.vapi.cli("show cradle bfd"))
+        # one which came through a router is not one of the session
+        trace = self.sent(
+            control(ttl=254), node="ip4-input", want="cradle-bfd-control4"
+        )
+        self.assertIn("ip4-punt", trace)
+        self.assertIn(", 1 seen", self.vapi.cli("show cradle bfd"))
+        trace = self.sent(
+            ip6(host6, "2001:db8:f0::1", 17, udp_to(49152, 3784, bfd_control(900, discr)), 255),
+            want="cradle-bfd-control6",
+        )  # fmt: skip
+        self.assertIn("ip6-punt", trace)
+        self.assertIn(", 2 seen", self.vapi.cli("show cradle bfd"))
+
+        # no packet for as long as was said: the watcher is told, once
+        out, _ = watch.communicate(timeout=30)
+        self.assertEqual(out, f"detect-down {discr}\nevents 1\n")
+        self.assertIn(", 2 seen, down", self.vapi.cli("show cradle bfd"))
+        mid = self.stats()
+        self.assertEqual(mid["bfd_detect_downs"], before["bfd_detect_downs"] + 1)
+        # a watcher which comes later is told what is down
+        self.assertIn(f"detect-down {discr}\n", self.ok("bfd", "watch", "1", "10"))
+
+        # A packet again: the session is not down, and a watcher is told
+        # nothing until it goes down again.
+        self.sent(control(), node="ip4-input", want="cradle-bfd-control4")
+        watch = self.bfd_watch(1, 20)
+        out, _ = watch.communicate(timeout=30)
+        self.assertEqual(out, f"detect-down {discr}\nevents 1\n")
+        self.assertEqual(
+            self.stats()["bfd_detect_downs"], before["bfd_detect_downs"] + 2
+        )
+
+        # A session needs a discriminator and a time. Echo packets are sent
+        # at an interface, which is one of linux-cp.
+        self.refused(3, "bfd", "detect", "0", "1000000")
+        self.refused(3, "bfd", "detect", "5702", "0")
+        self.refused(9, "bfd", "echo", "5703", "10.240.0.1", host, "50000", "3", "nope")
+        self.refused(3, "bfd", "echo", "5703", "10.240.0.1", host6, "50000", "3", "e0")
+        self.refused(3, "bfd", "echo", "5703", "10.240.0.1", host, "0", "3", "e0")
+        self.refused(3, "bfd", "echo", "5703", "10.240.0.1", host, "50000", "0", "e0")
+        self.refused(3, "bfd", "echo", "0", "10.240.0.1", host, "50000", "3", "e0")
+
+        # Disarmed: the port is given back. One which is not armed is
+        # disarmed without an error.
+        self.ok("bfd", "no-detect", str(discr))
+        self.ok("bfd", "no-detect", str(discr))
+        self.ok("bfd", "no-echo", "5703")
+        self.assertNotIn("cradle-bfd-control", self.vapi.cli("show udp ports"))
+        self.assertNotIn("session", self.vapi.cli("show cradle bfd"))
+        for _ in range(50):
+            after = self.stats()
+            if after["bfd_watchers"] == before["bfd_watchers"]:
+                break
+            self.sleep(0.1)
+        self.assertEqual(after["bfd_watchers"], before["bfd_watchers"])
+        self.assertEqual(after["bfd_watches"], before["bfd_watches"] + 3)
+        self.assertEqual(after["bfd_detect_sessions"], before["bfd_detect_sessions"])
+        self.assertEqual(after["bfd_detect_arms"], before["bfd_detect_arms"] + 1)
+        self.assertEqual(after["bfd_detect_disarms"], before["bfd_detect_disarms"] + 1)
+        self.assertEqual(after["bfd_detect_errors"], before["bfd_detect_errors"] + 2)
+        self.assertEqual(after["bfd_echo_errors"], before["bfd_echo_errors"] + 1)
+        self.interfaces(up=False)
 
     def test_segments(self):
         """a nexthop puts its segments on the packets of a route"""
@@ -2442,6 +3364,78 @@ class TestCradle(VppAsfTestCase):
             self.assertEqual(after[name], 0, name)
         self.assertIn("relays: 0,", self.vapi.cli("show cradle relays"))
         self.assertNotIn("fc00:19:", self.vapi.cli("show sr localsids"))
+
+    def test_x_rem_resync(self):
+        """a resync keeps the mirror routes, the segments and the tunnels said again"""
+        a, b = 5111, 5112
+        ctx, table = "1291845632", "1950"
+        sid, seg = "fcbb:bb56:4:1::", "fcbb:bb56:b::5"
+        m1 = ("mirror", "add", ctx, "fcbb:bb56:3::/48", "End.DT46", "table", table)
+        m2 = ("mirror", "add", ctx, "fcbb:bb56:9::/48", "End.DT4", "table", table)
+        s1 = ("replseg", "set", seg, "to", "fcbb:bb57:1::100", "to", "fcbb:bb57:2::100")
+        s2 = ("replseg", "set", "fcbb:bb56:b::6", "to", "fcbb:bb57:3::100")
+        nh = ("nexthop", "5801", "gtp", "10.241.0.2", "gtp-src", "10.241.0.1", "teid", "1000")  # fmt: skip
+        route = ("route", "add", "10.98.0.0/24", "5801", "table", table)
+        p1 = ("pdr", "add", "10.240.0.1", "3000", "table", table)
+        p2 = ("pdr", "add", "10.240.0.1", "3001", "table", table)
+        names = ("mirror_routes", "repl_segs", "gtp_nexthops", "gtp_pdrs")
+
+        self.ok("sid", "add", sid, "End.M", "table", ctx, instance=a)
+        self.ok("sid", "add", seg, "End.Replicate", instance=a)
+        for call in (m1, m2, s1, s2, nh, route, p1, p2):
+            self.ok(*call, instance=a)
+        self.ok("bfd", "detect", "5811", "1000000", instance=a)
+        before = self.stats()
+        self.assertEqual([before[n] for n in names], [2, 2, 1, 2])
+        self.assertEqual(before["bfd_detect_sessions"], 1)
+        fib = self.vapi.cli(f"show ip fib table {table} 10.98.0.0/24")
+        self.assertIn("cradle-gtp-encap: GTP-U TEID 1000", fib)
+
+        # A session of BFD is armed when it is up, which may be before the
+        # client says anything else: that begins nothing.
+        self.ok("bfd", "detect", "5812", "1000000", instance=b)
+        self.assertEqual(self.stats()["client_sessions"], before["client_sessions"])
+        self.assertEqual(self.stats()["bfd_detect_sessions"], 2)
+
+        # everything stays while the next client says what it has, but the
+        # sessions of BFD of the last one: those are of nobody now
+        self.ok("resync", "begin", instance=b)
+        self.assertEqual(self.stats()["bfd_detect_sessions"], 1)
+        self.assertIn("session 5812:", self.vapi.cli("show cradle bfd"))
+        self.ok("sid", "add", sid, "End.M", "table", ctx, instance=b)
+        for call in (m1, s1, nh, route, p1):
+            self.ok(*call, instance=b)
+        mid = self.stats()
+        self.assertEqual([mid[n] for n in names], [2, 2, 1, 2])
+        self.assertEqual(self.vapi.cli(f"show ip fib table {table} 10.98.0.0/24"), fib)
+
+        # the end: what was not said again is gone
+        self.ok("resync", "end", instance=b)
+        after = self.stats()
+        self.assertEqual([after[n] for n in names], [1, 1, 1, 1])
+        self.assertEqual(after["sids"], 1)
+        shown = self.vapi.cli("show cradle sids")
+        self.assertIn("fcbb:bb56:3::/48", shown)
+        self.assertNotIn("fcbb:bb56:9::/48", shown)
+        self.assertIn(f"replication segment {seg}", shown)
+        self.assertNotIn("fcbb:bb56:b::6", shown)
+        shown = self.vapi.cli("show cradle gtp")
+        self.assertIn("TEID 3000", shown)
+        self.assertNotIn("TEID 3001", shown)
+        self.assertEqual(self.vapi.cli(f"show ip fib table {table} 10.98.0.0/24"), fib)
+        self.assertEqual(after["bfd_detect_sessions"], 1)
+
+        # A client which is another and begins no resync: nothing is left.
+        self.ok("etree", "leaf-arg", "0", instance=5113)
+        after = self.stats()
+        for name in names + ("sids", "routes4", "bfd_detect_sessions"):
+            self.assertEqual(after[name], 0, name)
+        self.assertNotIn("cradle-gtp", self.vapi.cli("show udp ports"))
+        self.assertNotIn("cradle-bfd", self.vapi.cli("show udp ports"))
+        self.assertNotIn("fcbb:bb56:", self.vapi.cli("show sr localsids"))
+        self.assertNotIn(
+            "cradle-gtp-encap", self.vapi.cli(f"show ip fib table {table} 10.98.0.0/24")
+        )
 
     def test_y_resync(self):
         """a client keeps what the last one left, and ends with what it sent"""

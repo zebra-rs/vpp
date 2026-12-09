@@ -211,6 +211,29 @@ cradle_req_add_fdb_event (cradle_req_t *r)
   return e;
 }
 
+cradle_bfd_event_t *
+cradle_req_add_bfd_event (cradle_req_t *r)
+{
+  cradle_bfd_event_t *e;
+
+  if (r->watch_bfd.n_events == r->watch_bfd.n_alloc)
+    {
+      uint32_t n = r->watch_bfd.n_alloc ? 2 * r->watch_bfd.n_alloc : 16;
+
+      e = realloc (r->watch_bfd.events, n * sizeof (*e));
+      if (e == 0)
+	return 0;
+      r->watch_bfd.events = e;
+      r->watch_bfd.n_alloc = n;
+    }
+
+  e = r->watch_bfd.events + r->watch_bfd.n_events++;
+  memset (e, 0, sizeof (*e));
+  return e;
+}
+
+/* The flag is the first byte of what a WatchFdb and a WatchBfd have, so it
+   is one byte whichever of the two the request is. */
 int
 cradle_req_is_cancelled (cradle_req_t *r)
 {
@@ -259,6 +282,11 @@ cradle_req_free_reply (cradle_req_t *r)
       free (r->watch_fdb.events);
       r->watch_fdb.events = 0;
       r->watch_fdb.n_events = r->watch_fdb.n_alloc = 0;
+      break;
+    case CRADLE_OP_WATCH_BFD:
+      free (r->watch_bfd.events);
+      r->watch_bfd.events = 0;
+      r->watch_bfd.n_events = r->watch_bfd.n_alloc = 0;
       break;
     default:
       break;

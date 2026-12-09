@@ -152,8 +152,9 @@ What the calls do
        `Labels`_. With ``segs`` the packets are sent through those
        segments instead, see `SRv6`_. With ``vxlan_vtep``, ``vxlan_vni`` and
        ``vxlan_rmac`` they are routed into an L3 VNI, see `Symmetric IRB`_.
-       A nexthop into a GTP-U tunnel is kept as well, and a route which uses
-       it answers ``UNIMPLEMENTED``. ``backup_id`` is kept and not used.
+       With ``gtp_dst``, ``gtp_src`` and ``gtp_teid`` they are put in a
+       GTP-U tunnel, see `GTP-U`_. ``backup_id`` names the nexthop which
+       takes its place when its interface goes down, see `Fast reroute`_.
    * - ``SetNexthopGroup``
      - Kept by its id. The paths of its members are the paths of a route
        which uses it; a member which is there twice is one path of twice
@@ -180,12 +181,22 @@ What the calls do
      - The label is removed. One which is not there is not an error.
    * - ``AddLocalSid``
      - A local SID of VPP with the behaviour of VPP which does the same,
-       see `SRv6`_. One which is there and is set as something else is made
-       anew. ``UNIMPLEMENTED`` for a behaviour or a flavor VPP does not
-       have. The SID of a bridge domain is a behaviour of the plugin, see
-       `EVPN over SRv6`_.
+       or with a behaviour of the plugin where VPP has none, see `SRv6`_.
+       One which is there and is set as something else is made anew.
+       ``UNIMPLEMENTED`` for a behaviour which is not done. The SID of a
+       bridge domain is a behaviour of the plugin as well, see `EVPN over
+       SRv6`_.
    * - ``DelLocalSid``
      - The SID is removed. One which is not there is not an error.
+   * - ``SetReplSeg``, ``DelReplSeg``
+     - The branches which the packets to a SID of End.Replicate are copied
+       to, see `Replication segments`_.
+   * - ``AddMirrorRoute``, ``DelMirrorRoute``
+     - The SIDs of another router which this one takes the packets of when
+       that one is gone, at a SID of End.M, see `Egress protection`_.
+   * - ``AddGtpPdr``, ``DelGtpPdr``
+     - The packets of a GTP-U tunnel to this router are taken out of it and
+       looked up in a table, see `GTP-U`_.
    * - ``SetSrv6EncapSource``
      - The address which packets that are given segments are sent from,
        and the frames which are sent to a SID. The nexthops with segments
@@ -233,7 +244,8 @@ What the calls do
        or ``etree_leaf_sid`` for those of the leaves of an E-Tree.
    * - ``WatchFdb``
      - A stream of what VPP learns and forgets at the ports, which begins
-       with what it has learned by now.
+       with what it has learned by now. The headers of the reply are sent
+       at once, as a client of tonic expects.
    * - ``AddXconnect``, ``DelXconnect``
      - A port, or one VLAN of it, is a wire to one other PE, see
        `Cross-connects`_.
@@ -258,6 +270,15 @@ What the calls do
    * - ``SetEtreeRootOnly``
      - A router gets nothing a leaf sent by the slot to its address and
        label, or to its SID.
+   * - ``ArmBfdEcho``, ``DisarmBfdEcho``
+     - VPP sends the Echo packets of a session of BFD, and says when none
+       comes back, see `BFD`_.
+   * - ``ArmBfdDetect``, ``DisarmBfdDetect``
+     - VPP watches the control packets of a session, and says when none
+       comes.
+   * - ``WatchBfd``
+     - A stream of the sessions which went down, which begins with those
+       which are down now.
    * - ``GetFibSummary``
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
@@ -404,7 +425,8 @@ A local SID of the contract is a local SID of VPP:
    * - ``behavior``
      - In VPP
    * - End
-     - ``end``.
+     - ``end``. With the flavor USP or USD the endpoint of the plugin, see
+       below.
    * - End.X, and uA with an address
      - ``end.x``, to the neighbour ``nh6`` on the interface ``oif``, or to
        the gateway and the interface of the nexthop ``nexthop_id``. Behind
@@ -415,11 +437,17 @@ A local SID of the contract is a local SID of VPP:
        which every node of the domain has, and behind it the micro-SID of
        this node, which is shifted out of the destination. If no other
        micro-SID follows, the next segment of the routing header is taken,
-       as by End.
+       as by End. With a table, ``vrf_table_id``, or with the flavor USP
+       or USD it is the endpoint of the plugin.
    * - uA.lib, the uA as the micro-SID behind that of the node
      - ``ua``: shifted out likewise, and the packet goes to the neighbour.
    * - End.T
-     - ``end.t``, with the table ``vrf_table_id``.
+     - ``end.t``, with the table ``vrf_table_id``. With the flavor USP or
+       USD the endpoint of the plugin.
+   * - End.Replace, End.X.Replace
+     - The endpoint of the plugin: End and End.X with REPLACE-C-SID. The
+       block is ``lb_bits`` long and the C-SID behind it ``ln_bits`` and
+       ``fun_bits`` together, 16 or 32.
    * - End.DT4, End.DT6
      - ``end.dt4`` and ``end.dt6``, with that table.
    * - End.DT46
@@ -433,15 +461,61 @@ A local SID of the contract is a local SID of VPP:
    * - End.DX2, End.DX2V
      - ``INVALID_ARGUMENT``: the SID of a cross-connect is made with it,
        by ``AddXconnect``, see `Cross-connects`_.
+   * - End.M
+     - The endpoint of the plugin, with the mirror routes of the context
+       ``vrf_table_id``, see `Egress protection`_.
+   * - End.Replicate
+     - The endpoint of the plugin, which copies the packet to the branches
+       of a replication segment, see `Replication segments`_.
    * - anything else
-     - ``UNIMPLEMENTED``: a uN with a table of its own, End.B6.Encaps,
-       End.M, End.Replace, End.X.Replace and End.Replicate.
+     - ``UNIMPLEMENTED``: End.B6.Encaps.
 
 The table of a SID is made if it is not there, and stays while the SID
-does. Of the flavors, PSP is handed to VPP. USP and USD answer
-``UNIMPLEMENTED``: VPP drops a packet which comes to an End or a uN SID with
-no segment left, whatever is in it. A SID which is set again as it is stays
-as it is, with its counters.
+does. A SID which is set again as it is stays as it is, with its counters.
+
+Of the flavors, PSP is handed to VPP, which takes the routing header off
+when the segment it moves to is the last. The other two are about a packet
+which comes with no segment left, or with no routing header at all, and
+VPP drops that at an End, an End.T or a uN SID, whatever is in it. So a SID
+with USP or USD is not one of VPP's own but of a behaviour of the plugin,
+``cradle.end`` in ``show sr localsids``, whose node ``cradle-srv6-end``
+does what End, End.T and uN of VPP do and three things more:
+
+* With USD, a packet in a packet which has no segment left is taken out
+  and looked up, IPv4 or IPv6, in the table of the SID or in the default
+  table: what End.DT46 does, at a SID which is a segment like any other
+  for the packets which have more of them.
+* Anything else with no segment left is for this router, which gets it as
+  a packet to one of its addresses: an echo request to the SID is
+  answered. With USP its routing header is taken off first.
+* A uN with a table: the segment which the last micro-SID of an address
+  leads to is looked up in that table, as by End.T. A micro-SID which
+  another one follows is shifted out and looked up as the packet came.
+
+USP and USD at a SID which sends the packet to a neighbour, or which takes
+a packet out by itself, answer ``UNIMPLEMENTED``; zebra-rs gives such a
+SID PSP alone.
+
+REPLACE-C-SID (RFC 9800) is the same node. Such a SID is a block, a C-SID
+and an argument, and an entry of the routing header is a container of four
+C-SIDs of 32 bits, or eight of 16, which is read from its end. The last
+bits of the address say which place of the container the C-SID in the
+address was taken from. The node copies the one before it over the C-SID
+of the address and leaves the block alone; when that place is empty or the
+container is done it moves to the next entry, which is a container to be
+begun at its end, or after a container which ended early a whole address.
+PSP takes the routing header off when the address holds the last C-SID of
+the last container. With an adjacency, End.X, the packet then goes to the
+neighbour, and otherwise it is looked up. A trace says what was done:
+
+.. code-block:: console
+
+   00:00:14:275549: cradle-srv6-end
+     cradle-srv6-end: the next C-SID, to fcbb:bbbb:1:2::3, 0 left, the routing header is taken off
+
+A routing header which does not hold the entry it points to is dropped and
+counted as bad traffic of the SID. The SIDs of this behaviour are those of
+a client: the CLI of VPP has no words for one.
 
 The contract has one SID for a table and both families, End.DT46: the SID
 of a VRF of an L3VPN serves its IPv4 and its IPv6 routes. VPP has End.DT4
@@ -512,6 +586,155 @@ What follows from that:
   answers ``FAILED_PRECONDITION``, the nexthop is kept without its
   segments, and a route through it is refused.
 * A label whose nexthop has segments answers ``UNIMPLEMENTED``.
+
+Fast reroute
+------------
+
+A nexthop with ``backup_id`` has a second way out: the nexthop of that id,
+which is to be used while the interface of the first is down. zebra-rs
+sends the repair which IS-IS computed for a route that way (TI-LFA): the
+backup is a nexthop to another neighbour with the labels of the repair, or
+with its segments, which are inserted (``encap_mode`` 2).
+
+The FIB of VPP has this as paths of two preferences: of the paths of an
+entry those with the best preference which are resolved forward, and a
+path to a neighbour on an interface which is down is not resolved. VPP
+tells the paths of an entry apart by neighbour and interface, though, and
+labels belong to a path. So the two are not paths of the route. Each
+nexthop with a backup has an entry of its own, ``fd00::`` with its id in
+the last 32 bits, in one of two IPv6 tables the plugin keeps for them, one
+for the IPv4 routes and one for the IPv6 routes. That entry has the path
+of the nexthop with preference 0 and the path of the backup with
+preference 1, and a route through the nexthop has one path, through that
+address:
+
+.. code-block:: console
+
+   vpp# show ip fib 192.168.1.4/32
+   192.168.1.4/32 fib:0 index:63 locks:2
+     cradle refs:1 src-flags:added,contributing,active,
+       path-list:[67] locks:2 flags:shared, uPRF-list:57 len:2 itfs:[1, 3, ]
+         path:[101] pl-index:67 ip6 weight=1 pref=0 recursive:  oper-flags:resolved,
+           via fd00::8 in fib:5 via-fib:62 via-dpo:[dpo-load-balance:65]
+       Extensions:
+        path:101  labels:[[implicit-null pipe ttl:0 exp:0]]
+    forwarding:   unicast-ip4-chain
+     [@0]: dpo-load-balance: [proto:ip4 index:67 buckets:1 uRPF:57 to:[0:0]]
+       [0] [@13]: dpo-load-balance: [proto:ip4 index:66 buckets:1 uRPF:55 to:[0:0]]
+             [0] [@14]: mpls-label[@2]:[16004:255:0:eos]
+
+   vpp# show ip6 fib index 5 fd00::8/128
+   cradle: a nexthop and its backup, for IPv4 routes, fib_index:5, ...
+   fd00::8/128 fib:5 index:62 locks:4
+     cradle refs:1 src-flags:added,contributing,active,
+       path-list:[65] locks:4 flags:shared, uPRF-list:55 len:2 itfs:[1, 3, ]
+         path:[97] pl-index:65 ip4 weight=1 pref=0 attached-nexthop:  oper-flags:resolved,
+           10.0.12.2 memif1/0
+         path:[98] pl-index:65 ip4 weight=1 pref=1 attached-nexthop:  oper-flags:resolved,
+           10.0.13.2 memif2/0
+       Extensions:
+        path:97  labels:[[16004 pipe ttl:255 exp:0]]
+        path:98  labels:[[16003 pipe ttl:255 exp:0][15001 pipe ttl:255 exp:0][16004 pipe ttl:255 exp:0]]
+
+What follows from that:
+
+* When the interface goes down VPP changes the one entry, and every route
+  through the nexthop forwards by the backup at once, however many there
+  are. No client has to be there: zebra-rs sends other routes when IS-IS
+  has converged, and until then, or with no zebra-rs running, the packets
+  take the repair.
+* A backup with segments is a path through the address of its policy, see
+  `SRv6`_. It is taken while the neighbour of the nexthop cannot be
+  reached, and VPP sends the packet to the first segment by its own route.
+* The entry is made when the first route of a family names the nexthop.
+  It needs a nexthop with a gateway and an interface and without segments,
+  and a backup which is set and is such a nexthop too or has segments.
+  Otherwise the route goes by the nexthop as if it named no backup; ``show
+  cradle`` counts those routes.
+* A nexthop which is set again, or whose backup is, changes its entry, and
+  with it the routes which are there.
+* A label which is swapped (``AddIlm``) with such a nexthop gets the path
+  of the backup with preference 1 next to its own: a label has one
+  nexthop, so the two paths can be told apart. zebra-rs sends its labels
+  without a backup today.
+* The packet of a route through such an entry passes one object of the FIB
+  more than one which goes to the neighbour directly.
+
+``show cradle nexthops`` says ``backup 7, in the FIB`` for a nexthop with
+its entry. The labels of the nexthop are on its path in the entry, and the
+path of the route has none of its own; the implicit null label above is
+what the route to one address of the default table gets, see `EVPN over
+MPLS`_.
+
+Replication segments
+--------------------
+
+A replication segment (RFC 9524) is a SID of End.Replicate and its
+branches, each a SID of another router, or of this one. The SID is set as
+any other, and the segment by ``SetReplSeg``, in either order: a packet to
+a SID which has no segment yet is dropped. ``SetReplSeg`` replaces the
+branches of a segment which is there, and ``DelReplSeg`` removes them; a
+segment which is not there is not an error.
+
+The node ``cradle-srv6-replicate`` makes a copy of the packet for each
+branch. A copy differs from the packet in its destination, which is the SID
+of the branch, and in nothing else: the routing header is not looked at,
+and a packet which came in a packet stays in it. A copy is then sent:
+
+* with a ``nexthop_id``, to that neighbour. The nexthop has to be an IPv6
+  neighbour with a gateway and an interface, without labels, segments or
+  a tunnel; ``INVALID_ARGUMENT`` otherwise;
+* without one, by the route to the SID in the default table, which is how
+  a branch of this router, ``is_local``, such as the SID of a bridge
+  domain, is reached. Such a branch with a nexthop, and a branch which is
+  the segment itself, are ``INVALID_ARGUMENT``.
+
+The hop limit is taken down once, as the copies leave. A packet whose hop
+limit would not last, or is under ``hop_limit_threshold``, is not copied
+and is counted. A branch which is a replication segment here is copied
+again, four times at most, so that segments which name each other end.
+
+zebra-rs sets a segment from ``segment-routing replication-segment``. In
+``show cradle sids``:
+
+.. code-block:: console
+
+   SID fcbb:bbbb:1:b::5/128 End.Replicate
+   replication segment fcbb:bbbb:1:b::5
+     to fcbb:bbbb:2:: nexthop 3
+     to fcbb:bbbb:3::
+
+Egress protection
+-----------------
+
+A router can protect another which is the last of a path (RFC 9563): when
+that one is gone, the router before it sends the packets to it to a SID of
+the protector, End.M, in a packet of their own. End.M takes the packet out,
+which is still one to a SID of the router which is gone, and looks it up
+among the mirror routes of its context: those SIDs, set by
+``AddMirrorRoute``, with what the router which is gone did with them,
+End.DT4, End.DT6 or End.DT46, and the table here which does the same, a VRF
+of the same customer. A mirror route then takes out the packet of the VRF
+and looks it up in that table, through the node ``cradle-srv6-mirror``.
+
+A context is a number of the client, ``vrf_table_id`` of the SID and of the
+routes, and not a table of VPP: the plugin makes a table for it which no
+interface is in, ``cradle: the mirror routes of context N`` in ``show ip6
+fib summary``, and removes it with the last SID or route which names it.
+The tables of the mirror routes are made as those of any SID are.
+
+A packet to End.M which carries no IPv6 packet, or whose routing header has
+segments left, and one to a SID which no mirror route is for, is dropped
+and counted. The packet in it may have a routing header of its own, whose
+segments are to be used up.
+
+zebra-rs sends End.M and its routes for ``egress-protection protect`` of
+IS-IS with ``via-vrf`` and ``dataplane srv6``. In ``show cradle sids``:
+
+.. code-block:: console
+
+   SID fcbb:bbbb:2:4d::/128 End.M context 1291845632
+   mirror route context 1291845632 fcbb:bbbb:9::/48 End.DT46 table 100
 
 Bridge domains
 --------------
@@ -830,6 +1053,107 @@ it otherwise does with ``lcp-auto-subint``.
 A port all of which is cross-connected cannot be in a bridge domain as
 well. A cross-connect goes with the interface of its port.
 
+GTP-U
+-----
+
+GTP-U (TS 29.281) carries the packets of a mobile network between the gNB
+and the UPF. The contract has it in two pieces which know nothing of each
+other: a nexthop which puts a packet in a tunnel, and a rule, a PDR, which
+takes the packets of a tunnel out. VPP's own plugin for GTP-U has a tunnel
+as an interface with both ends and one TEID for both directions, so it is
+not used: the plugin does both with nodes of its own.
+
+A nexthop with ``gtp_dst``, ``gtp_src`` and ``gtp_teid`` puts a packet in
+a tunnel from ``gtp_src`` to ``gtp_dst``: a new IPv4 or IPv6 header with a
+TTL of 64, UDP from and to port 2152, and the eight bytes of GTP-U with the
+TEID, by the node ``cradle-gtp-encap``. The packet in the tunnel is not
+changed, its TTL neither, and either family goes in a tunnel of either.
+The three are needed together, and both addresses are of one family. The
+tunnel is reached as the segments of a nexthop are, through an address of
+the nexthop in two tables of the plugin, see `SRv6`_. Then:
+
+* with an interface, the packet goes to the gateway of the nexthop on it,
+  or without a gateway to the other end of the tunnel;
+* without one, the other end is looked up in the default table.
+
+Such a nexthop has no labels and no segments, and a label which names it
+answers ``INVALID_ARGUMENT``.
+
+``AddGtpPdr`` takes the packets which come to the address ``dst``, of this
+router, with the TEID ``teid`` at a port of the table ``match_vrf``, out of
+the tunnel, and has them looked up in the table ``vrf``, by the node
+``cradle-gtp4-decap`` or ``cradle-gtp6-decap``. A PDR which is there is
+changed. The plugin takes UDP port 2152 of a family while it has a PDR of
+that family, and answers ``FAILED_PRECONDITION`` if VPP's plugin for GTP-U
+has it. What then comes to the port and is for no PDR, and what is not a
+packet of a tunnel, an echo request or an end marker, goes to Linux, as it
+would have without the plugin. The extension headers of GTP-U are skipped.
+A packet whose TTL is spent, and one which is cut short, is dropped and
+counted.
+
+``dst`` is an address of an interface of VPP: VPP gives a packet to UDP
+only when it is for one of its own.
+
+zebra-rs sends both for a BGP VRF with ``afi-safi mup dataplane gtp``: a
+nexthop to the gNB of a Session-Transformed route of Type 1 and the route
+of the UE through it, and a PDR for one of Type 2.
+
+.. code-block:: console
+
+   vpp# show cradle gtp
+   nexthop 3: GTP-U TEID 305419896 from 10.0.1.254 to 10.0.1.1, by 10.0.1.1 at tap1
+   tunnel to 10.0.1.254 TEID 1280 in table 0: looked up in table 1
+
+BFD
+---
+
+The sessions of BFD (RFC 5880, 5881) are those of the control plane: it
+sends the control packets, takes those of the other end and decides what a
+session is. Two things it hands to VPP for a session which is up, because
+they are about packets which come, or do not, many times a second. VPP's
+own BFD has sessions which VPP runs, and is not used.
+
+``ArmBfdEcho`` has VPP send the Echo packets of a session: a packet from
+``local`` to ``local``, UDP port 3785, with a TTL of 255, which is sent to
+the neighbour ``peer`` at the interface ``oif``. The neighbour sends it back
+as any packet to this router. A process of the main thread sends them every
+``tx_us``, one millisecond at the least, and the feature ``cradle-bfd-echo4``
+or ``cradle-bfd-echo6`` takes those which come back on that interface,
+before the lookup: VPP would drop a packet from one of its own addresses.
+When none came back for ``detect_mult`` times the interval the session is
+down. A discriminator, an interval or a multiplier of 0 is
+``INVALID_ARGUMENT``. The Echo packets of the other end need nothing: VPP
+forwards them as any packet.
+
+``ArmBfdDetect`` has VPP watch the control packets of the other end: those
+to UDP port 3784 with a TTL of 255, by the discriminator of this end in
+them. They go on to Linux as before, through the node
+``cradle-bfd-control4`` or ``cradle-bfd-control6``, which the plugin puts
+on the port while a session is watched, and answers ``FAILED_PRECONDITION``
+if VPP's BFD has it. When none came for ``detect_us`` the session is down.
+The time runs from the first packet after the session was armed.
+
+``WatchBfd`` says each session which went down, with ``kind`` 0 for the
+Echo and 1 for the control packets, once, and again if it goes down again
+after packets came. It begins with the sessions which are down when it is
+called, and its headers are sent at once: zebra-rs takes the engine to be
+there only then. The control plane then takes the session down and
+disarms it. A disarm of a session which is not there is not an error.
+
+The calls of BFD decide nothing about the client, see `Clients`_: zebra-rs
+makes them from a task of its own. When another client takes the plugin
+over, the sessions of the others go, which nobody would disarm.
+
+zebra-rs arms both for IS-IS with ``bfd echo-mode`` and ``detect-offload``
+when ``ZEBRA_CRADLE_BFD_ENDPOINT`` names the socket of the plugin.
+
+.. code-block:: console
+
+   vpp# show cradle bfd
+   session 3629793043: echo from 10.0.12.1 by 10.0.12.2 at memif1/0 every 50000 us, down after 3 without one back, 135 sent, 135 back
+   session 3629793043: down after 900000 us without a control packet, 27 seen
+   1 watch, 3 events
+
 Clients
 -------
 
@@ -870,11 +1194,11 @@ any other call
   to start from nothing.
 
 A call which only reads, ``GetStats``, ``GetFibSummary``, ``Dump``,
-``WatchFdb`` and ``GetCapabilities``, decides nothing and makes no client: a
-control plane probes the plugin and asks what it can do before it takes it
-over. Calls
-without the metadata belong to whichever client is there, and remove
-nothing.
+``WatchFdb``, ``WatchBfd`` and ``GetCapabilities``, decides nothing and
+makes no client: a control plane probes the plugin and asks what it can do
+before it takes it over. Neither do the calls of BFD, which zebra-rs makes
+from a task of its own, see `BFD`_. Calls without the metadata belong to
+whichever client is there, and remove nothing.
 
 The same client may begin a resync at any time, to have the plugin drop
 what it no longer wants without naming it. A begin while a resync is open
@@ -973,7 +1297,10 @@ Showing the state
    labels:        4, 5 set, 0 deleted, 0 not there, 0 failed
                   MPLS enabled on 3 interfaces
    SIDs:          4, 4 set, 0 deleted, 0 not there, 0 failed
+                  1 replication segments, 1 set, 0 deleted, 0 failed
+                  1 mirror routes in 1 contexts, 1 set, 0 deleted, 0 failed
    nexthops:      3, 0 groups
+                  1 with their backup in the FIB, 0 routes without one
                   1 with segments, 0 failed, sent from fcbb:bbbb:1::
    ports:         0, 1 tables, 0 moves of an interface
    bridging:      2 bridge domains, 2 ports, 2 remotes
@@ -981,6 +1308,9 @@ Showing the state
                   2 addresses set, 2 added, 0 deleted, 0 not there, 0 failed
                   1 addresses learned, 1 learned, 0 aged, 1 watchers, 212 scans
    xconnects:     2, 2 set, 0 deleted, 0 not there, 0 failed
+   GTP-U:         1 nexthops with a tunnel, 0 failed; 1 tunnels which come in, 1 set, 0 deleted, 0 failed
+   BFD:           1 sessions with Echo, 1 armed, 0 disarmed, 0 failed, 135 sent, 0 not sent, 0 went down
+                  1 sessions watched, 1 armed, 0 disarmed, 0 failed, 0 went down; 1 watch
    neighbours:    6 set
    flushes:       0, 0 routes removed
    resyncs:       1, 0 routes removed, one is open
@@ -990,6 +1320,8 @@ Showing the state
    nexthop 2: via fe80::fe:eff:fede:23f2 ifindex 7, 2 routes
    nexthop 3: via 10.0.12.2 ifindex 7 labels 16003 24000 pipe, 1 routes
    nexthop 4: via fe80::fe:f0ff:fe98:63d3 ifindex 7 segs fcbb:bbbb:3:40:: encaps, 2 routes
+   nexthop 7: via 10.0.13.2 ifindex 8 labels 16003 15001 16004 pipe, 0 routes
+   nexthop 8: via 10.0.12.2 ifindex 7 labels 16004 pipe backup 7, in the FIB, 1 routes
 
    vpp# show cradle sids
    SID fcbb:bbbb:1::/48 uN block 32
@@ -1039,12 +1371,15 @@ The routes themselves are in ``show ip
 fib`` and ``show ip6 fib``, and the labels in ``show mpls fib``, under the
 source ``cradle``. The ``routes`` of a nexthop count the labels which use it
 as well. The line about MPLS is there once there was a label, and the one
-about segments once a nexthop had some or a source was set. The SIDs are in
-``show sr localsids`` and the nexthops with segments in ``show sr
+about segments once a nexthop had some or a source was set. The one about
+backups is there once a nexthop had one, see `Fast reroute`_. The SIDs are
+in ``show sr localsids`` and the nexthops with segments in ``show sr
 policies``.
 
-The lines about bridging and about cross-connects are there once there was
-something of either. The tunnels are all the plugin made: those of the
+The lines about replication segments, mirror routes, GTP-U and BFD are
+there once there was something of each, and ``show cradle sids``, ``show
+cradle gtp`` and ``show cradle bfd`` list them. The lines about bridging
+and about cross-connects are there once there was something of either. The tunnels are all the plugin made: those of the
 bridge domains, among them the relays to the SIDs, of the L3 VNIs and of
 the cross-connects to a VTEP or to a PE. What VPP has of them is in ``show
 bridge-domain``, ``show l2fib``, ``show vxlan tunnel``, ``show mpls
@@ -1088,6 +1423,10 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock nexthop 4 seg fcbb:bbbb:2:: seg fcbb:bbbb:3:40::
    $ cradle_test_client /run/vpp/cradle.sock route add 10.1.2.0/24 4 table 100
    $ cradle_test_client /run/vpp/cradle.sock dump srv6
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 5 via 10.0.13.2 ifindex 8 label 16003
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 6 via 10.0.12.2 ifindex 7 backup 5
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:4:: End psp usd
+   $ cradle_test_client /run/vpp/cradle.sock sid add fcbb:bbbb:1:1::/80 End.Replace block 48 node 16 fun 16
    $ cradle_test_client /run/vpp/cradle.sock port set e1 100
    $ cradle_test_client /run/vpp/cradle.sock port bridge e1 100
    $ cradle_test_client /run/vpp/cradle.sock vtep 192.168.1.1
@@ -1133,16 +1472,40 @@ the server, routes, groups, tables, the labels of a nexthop and each kind
 of incoming label, the local SIDs, the nexthops with segments, the bridge
 domains with their remotes over VXLAN, over MPLS and over SRv6, the
 Ethernet segments and their routers, the leaves of an E-Tree, the L3 VNIs,
-the refusals, the capabilities, resyncs and a new client which knows of
+replication segments, End.M and its mirror routes, the nexthops with a
+GTP-U tunnel and the PDRs, the sessions of BFD and their watch, the
+refusals, the capabilities, resyncs and a new client which knows of
 none. There is no linux-cp in it, so its nexthops are gateways without an
 interface, it has no SID to a neighbour, no port and so no cross-connect,
-and no packet goes through it. Ports, interfaces and forwarding are tested
-with zebra-rs as the client, by features of its BDD suite:
+and no nexthop with its backup in the FIB. The packets which go through it
+are those of the endpoint of the plugin, `SRv6`_: the test writes them
+byte for byte, the packet generator of VPP sends them, and the trace says
+what became of each. Ports, interfaces and the rest of forwarding are
+tested with zebra-rs as the client, by features of its BDD suite:
 
 * ``vpp_cradle`` and ``vpp_vrf_cradle``: routes, and ports in a VRF;
 * ``vpp_l3vpn_mpls`` and ``vpp_l3vpn_srv6``: an L3VPN over three VPP
   routers, with packets of both families under one label of a VRF, and to
   one SID of a VRF;
+* ``vpp_tilfa_mpls`` and ``vpp_tilfa_srv6``: four routers in a ring with
+  the repairs of IS-IS as backups, of labels and of segments. The router
+  in the middle of the short way is stopped with zebra-rs killed on both
+  ends, and the hosts reach each other the long way round;
+* ``vpp_srv6_endpoint``: four routers in a line whose locators have
+  flavors, two of them with REPLACE-C-SID. A host sends packets with
+  segments, among them a container of C-SIDs, and they are taken out at an
+  End SID and at a uN with USD, and go from C-SID to C-SID;
+* ``vpp_srv6_replicate``: a replication segment of zebra-rs whose two
+  branches are the next two routers. A ping to its SID is answered twice;
+* ``vpp_srv6_mirror``: the egress protection of IS-IS. A packet to a SID of
+  the router which is protected, in a packet to End.M, reaches the host in
+  the VRF of the protector;
+* ``vpp_gtp``: a UPF with the MUP controller of zebra-rs and a session of
+  ``pfcp-inject``. A ping of the UE in a tunnel from the gNB is taken out,
+  and the answer comes back in the tunnel of the UE;
+* ``vpp_bfd``: two routers with BFD for IS-IS, Echo and the control packets
+  in VPP. When either stops coming, by a classifier of VPP, the session
+  goes down, and comes back up;
 * ``vpp_evpn_vxlan``: two PEs which bridge over VXLAN, with what VPP learns
   advertised, forgotten and moved;
 * ``vpp_evpn_vxlan_irb``: two PEs which route between their VRFs through an

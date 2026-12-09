@@ -87,6 +87,17 @@ typedef enum
   CRADLE_OP_SET_ETREE_LEAF_ARG,
   CRADLE_OP_SET_ETREE_REMOTE,
   CRADLE_OP_SET_ETREE_ROOT_ONLY,
+  CRADLE_OP_SET_REPL_SEG,
+  CRADLE_OP_DEL_REPL_SEG,
+  CRADLE_OP_ADD_MIRROR_ROUTE,
+  CRADLE_OP_DEL_MIRROR_ROUTE,
+  CRADLE_OP_ADD_GTP_PDR,
+  CRADLE_OP_DEL_GTP_PDR,
+  CRADLE_OP_ARM_BFD_ECHO,
+  CRADLE_OP_DISARM_BFD_ECHO,
+  CRADLE_OP_ARM_BFD_DETECT,
+  CRADLE_OP_DISARM_BFD_DETECT,
+  CRADLE_OP_WATCH_BFD,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -123,9 +134,27 @@ typedef struct
 #define CRADLE_NH_F_SRV6   (1 << 3)
 #define CRADLE_NH_F_GTP	   (1 << 4)
 
-/* What a nexthop asks for beyond a gateway, an interface, labels and
-   segments, and which VPP does not do yet. */
-#define CRADLE_NH_ENCAP_GTP (1 << 2)
+/* the most branches a replication segment has */
+#define CRADLE_MAX_REPL_BRANCHES 32
+
+/* One branch of a replication segment: where a copy goes. */
+typedef struct
+{
+  uint8_t sid[16];
+  uint32_t nexthop_id; /* 0: the copy is looked up by the SID */
+  uint8_t is_local;    /* the SID is one of this router */
+} cradle_repl_branch_t;
+
+/* BfdEvent.kind */
+#define CRADLE_BFD_EVENT_ECHO_DOWN   0
+#define CRADLE_BFD_EVENT_DETECT_DOWN 1
+
+/* One event of WatchBfd: a session which is watched has gone down. */
+typedef struct
+{
+  uint32_t discr;
+  uint32_t kind; /* CRADLE_BFD_EVENT_* */
+} cradle_bfd_event_t;
 
 /* the most labels a nexthop puts on a packet */
 #define CRADLE_MAX_LABELS 12
@@ -335,7 +364,6 @@ typedef struct cradle_req
       uint8_t is_pipe; /* the labels get a TTL of their own, not that of the packet */
       uint8_t has_gateway;
       uint8_t is_ip6;
-      uint8_t encap;			 /* CRADLE_NH_ENCAP_* */
       /* symmetric IRB: the packet goes in a VXLAN tunnel of the L3 VNI to the
 	 VTEP, as a frame to the router there */
       uint8_t has_vxlan;
@@ -345,6 +373,12 @@ typedef struct cradle_req
       uint8_t n_segs;			 /* SRv6: the segments a packet is sent through */
       uint8_t srv6_mode;		 /* CRADLE_SRV6_MODE_* */
       uint8_t segs[CRADLE_MAX_SEGS][16]; /* the first to be visited first */
+      /* GTP-U: the packet goes in a tunnel, from gtp_src to gtp_dst, which
+	 are of one family */
+      uint8_t has_gtp;
+      cradle_ip_t gtp_src;
+      cradle_ip_t gtp_dst;
+      uint32_t gtp_teid;
     } set_nexthop;
 
     struct
@@ -588,6 +622,86 @@ typedef struct cradle_req
 
     struct
     {
+      uint8_t sid[16];
+      uint32_t hop_limit_threshold;
+      uint32_t n_branches;
+      cradle_repl_branch_t branches[CRADLE_MAX_REPL_BRANCHES];
+    } set_repl_seg;
+
+    struct
+    {
+      uint8_t sid[16];
+    } del_repl_seg;
+
+    struct
+    {
+      uint32_t ctx;
+      cradle_ip_t prefix;
+      uint32_t behavior; /* CRADLE_SRV6_BH_END_DT4, _DT6 or _DT46 */
+      uint32_t table_id;
+    } add_mirror_route;
+
+    struct
+    {
+      uint32_t ctx;
+      cradle_ip_t prefix;
+    } del_mirror_route;
+
+    struct
+    {
+      cradle_ip_t dst;
+      uint32_t teid;
+      uint32_t table_id;       /* where the packet of the tunnel is looked up */
+      uint32_t match_table_id; /* of the port the tunnel comes in at */
+    } add_gtp_pdr;
+
+    struct
+    {
+      cradle_ip_t dst;
+      uint32_t teid;
+      uint32_t match_table_id;
+    } del_gtp_pdr;
+
+    struct
+    {
+      uint32_t discr;
+      cradle_ip_t local;
+      cradle_ip_t peer;
+      uint32_t tx_us;
+      uint32_t detect_mult;
+      char oif[CRADLE_IFNAME_LEN];
+    } arm_bfd_echo;
+
+    struct
+    {
+      uint32_t discr;
+      uint32_t detect_us;
+    } arm_bfd_detect;
+
+    struct
+    {
+      uint32_t discr;
+    } disarm_bfd; /* of both kinds */
+
+    struct
+    {
+      /* as of WatchFdb, and at the same place: see cradle_req_cancel() */
+      uint8_t is_cancelled;
+
+      /* WatchBfd is executed in parts as WatchFdb is: first the sessions
+	 which are down by now, then those which go down. These are of the
+	 main thread. */
+      uint8_t has_begun;
+      uint64_t cursor; /* the next event of the ring */
+
+      /* the reply, filled with cradle_req_add_bfd_event() */
+      cradle_bfd_event_t *events;
+      uint32_t n_events;
+      uint32_t n_alloc;
+    } watch_bfd;
+
+    struct
+    {
       /* the reply */
       uint64_t routes4;
     } get_fib_summary;
@@ -705,7 +819,10 @@ cradle_dump_entry_t *cradle_req_add_dump_entry (cradle_req_t *r);
 /* A new event of the part of a WatchFdb, all zero, or 0 without memory. */
 cradle_fdb_event_t *cradle_req_add_fdb_event (cradle_req_t *r);
 
-/* Whether the client of a WatchFdb is gone, and saying so. */
+/* A new event of the part of a WatchBfd, all zero, or 0 without memory. */
+cradle_bfd_event_t *cradle_req_add_bfd_event (cradle_req_t *r);
+
+/* Whether the client of a WatchFdb or of a WatchBfd is gone, and saying so. */
 int cradle_req_is_cancelled (cradle_req_t *r);
 void cradle_req_cancel (cradle_req_t *r);
 

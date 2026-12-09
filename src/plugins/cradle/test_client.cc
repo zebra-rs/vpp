@@ -71,18 +71,32 @@ usage ()
     "                                         so many events came, or for so long, 2 s if\n"
     "                                         nothing is said\n"
     "nexthop <id> [via <address>] [ifindex <n>] [dev <name>] [label <n>]... [ttl pipe|uniform]\n"
-    "           [seg <address>]... [mode encaps|insert] [gtp <address>]\n"
+    "           [seg <address>]... [mode encaps|insert] [backup <id>]\n"
+    "           [gtp <address> gtp-src <address> teid <n>]\n"
     "           [vtep <address> vni <n> rmac <mac>]\n"
     "                                         the labels the outermost first; their TTL is that\n"
     "                                         of the packet (uniform) unless pipe is said; the\n"
-    "                                         segments the first to be visited first\n"
+    "                                         segments the first to be visited first; the\n"
+    "                                         backup is the nexthop to go to when the interface\n"
+    "                                         of this one is down\n"
     "ilm add <label> <id> swap|pop|pop-l3|pop-l2 [table <id>] [uniform]\n"
     "ilm del <label>                          an incoming label, by the nexthop <id>\n"
     "sid add <address>[/<len>] <behavior> [table <id>] [ifindex <n>] [nh6 <address>]\n"
-    "           [nexthop <id>] [block <bits>] [arg <bits>] [psp] [usp] [usd]\n"
+    "           [nexthop <id>] [block <bits>] [node <bits>] [fun <bits>] [arg <bits>]\n"
+    "           [psp] [usp] [usd]\n"
     "sid del <address>[/<len>]                a local SID; <behavior> is a name as the dump\n"
     "                                         prints it, End.DT46 or uN, or its number\n"
     "source <address>                         SetSrv6EncapSource\n"
+    "replseg set <sid> [threshold <n>] [to <sid> [nexthop <id>] [local]]...\n"
+    "replseg del <sid>                        a replication segment and its branches\n"
+    "mirror add <ctx> <prefix> <behavior> [table <id>]\n"
+    "mirror del <ctx> <prefix>                a mirror route of a context of End.M\n"
+    "pdr add <address> <teid> [table <id>] [match <id>]\n"
+    "pdr del <address> <teid> [match <id>]    a GTP-U tunnel which comes in\n"
+    "bfd echo <discr> <local> <peer> <tx-us> <mult> <dev>\n"
+    "bfd detect <discr> <detect-us>\n"
+    "bfd no-echo|no-detect <discr>\n"
+    "bfd watch [<events>] [<seconds>]         WatchBfd, as watch\n"
     "group <id> <nexthop-id>...\n"
     "route add <prefix> <id> [table <id>] [group]\n"
     "route del <prefix> [table <id>]\n"
@@ -732,6 +746,244 @@ watch (Cradle::Stub *stub, const std::vector<std::string> &args)
   return 0;
 }
 
+static int behavior_number (const std::string &name, uint32_t *behavior);
+
+static int
+replseg (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  if (args.size () < 2)
+    return usage ();
+
+  set_deadline (&ctx);
+
+  if (args[0] == "del" && args.size () == 2)
+    {
+      cradle::v1::ReplSegDel req;
+
+      req.set_sid (args[1]);
+      return report ("DelReplSeg", stub->DelReplSeg (&ctx, req, &reply));
+    }
+
+  if (args[0] != "set")
+    return usage ();
+
+  cradle::v1::ReplSeg req;
+  cradle::v1::ReplSegBranch *branch = nullptr;
+
+  req.set_sid (args[1]);
+  for (size_t i = 2; i < args.size (); i++)
+    {
+      if (args[i] == "local" && branch)
+	branch->set_local (true);
+      else if (i + 1 == args.size ())
+	return usage ();
+      else if (args[i] == "threshold")
+	req.set_hop_limit_threshold (strtoul (args[++i].c_str (), nullptr, 0));
+      else if (args[i] == "to")
+	{
+	  branch = req.add_branches ();
+	  branch->set_sid (args[++i]);
+	}
+      else if (args[i] == "nexthop" && branch)
+	branch->set_nexthop_id (strtoul (args[++i].c_str (), nullptr, 0));
+      else
+	return usage ();
+    }
+
+  return report ("SetReplSeg", stub->SetReplSeg (&ctx, req, &reply));
+}
+
+/* "address/length" into the two */
+static bool
+split_prefix (const std::string &s, std::string *addr, uint32_t *len)
+{
+  size_t slash = s.find ('/');
+
+  if (slash == std::string::npos)
+    return false;
+  *addr = s.substr (0, slash);
+  *len = strtoul (s.c_str () + slash + 1, nullptr, 10);
+  return true;
+}
+
+static int
+mirror (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+  std::string prefix;
+  uint32_t len = 0;
+
+  if (args.size () < 3 || !split_prefix (args[2], &prefix, &len))
+    return usage ();
+
+  set_deadline (&ctx);
+
+  if (args[0] == "del" && args.size () == 3)
+    {
+      cradle::v1::MirrorRouteDel req;
+
+      req.set_ctx (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_prefix (prefix);
+      req.set_prefix_len (len);
+      return report ("DelMirrorRoute", stub->DelMirrorRoute (&ctx, req, &reply));
+    }
+
+  if (args[0] != "add" || args.size () < 4 || args.size () % 2)
+    return usage ();
+
+  cradle::v1::MirrorRoute req;
+  uint32_t behavior = 0;
+
+  if (behavior_number (args[3], &behavior) < 0)
+    return usage ();
+  req.set_ctx (strtoul (args[1].c_str (), nullptr, 0));
+  req.set_prefix (prefix);
+  req.set_prefix_len (len);
+  req.set_behavior (behavior);
+  for (size_t i = 4; i + 1 < args.size (); i += 2)
+    {
+      if (args[i] != "table")
+	return usage ();
+      req.set_vrf_table_id (strtoul (args[i + 1].c_str (), nullptr, 0));
+    }
+
+  return report ("AddMirrorRoute", stub->AddMirrorRoute (&ctx, req, &reply));
+}
+
+static int
+pdr (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+  uint32_t table = 0, match = 0;
+
+  if (args.size () < 3 || args.size () % 2 == 0 || (args[0] != "add" && args[0] != "del"))
+    return usage ();
+
+  for (size_t i = 3; i + 1 < args.size (); i += 2)
+    {
+      if (args[i] == "table" && args[0] == "add")
+	table = strtoul (args[i + 1].c_str (), nullptr, 0);
+      else if (args[i] == "match")
+	match = strtoul (args[i + 1].c_str (), nullptr, 0);
+      else
+	return usage ();
+    }
+
+  set_deadline (&ctx);
+
+  if (args[0] == "del")
+    {
+      cradle::v1::GtpPdrDel req;
+
+      req.set_dst (args[1]);
+      req.set_teid (strtoul (args[2].c_str (), nullptr, 0));
+      req.set_match_vrf (match);
+      return report ("DelGtpPdr", stub->DelGtpPdr (&ctx, req, &reply));
+    }
+
+  cradle::v1::GtpPdr req;
+
+  req.set_dst (args[1]);
+  req.set_teid (strtoul (args[2].c_str (), nullptr, 0));
+  req.set_vrf (table);
+  req.set_match_vrf (match);
+  return report ("AddGtpPdr", stub->AddGtpPdr (&ctx, req, &reply));
+}
+
+static int
+bfd (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  if (args.empty ())
+    return usage ();
+
+  if (args[0] == "watch")
+    {
+      long want = args.size () > 1 ? atol (args[1].c_str ()) : 0;
+      double seconds = args.size () > 2 ? atof (args[2].c_str ()) : 2;
+      cradle::v1::WatchBfdRequest req;
+      cradle::v1::BfdEvent e;
+      long n = 0;
+
+      if (args.size () > 3)
+	return usage ();
+
+      if (!client_instance.empty ())
+	ctx.AddMetadata ("cradle-client-instance", client_instance);
+      ctx.set_deadline (std::chrono::system_clock::now () +
+			std::chrono::milliseconds ((long) (seconds * 1000)));
+
+      std::unique_ptr<grpc::ClientReader<cradle::v1::BfdEvent> > reader =
+	stub->WatchBfd (&ctx, req);
+
+      while (reader->Read (&e))
+	{
+	  printf ("%s %u\n", e.kind () ? "detect-down" : "echo-down", e.discr ());
+	  fflush (stdout);
+	  if (++n == want)
+	    {
+	      ctx.TryCancel ();
+	      break;
+	    }
+	}
+
+      grpc::Status s = reader->Finish ();
+
+      if (s.error_code () != grpc::StatusCode::CANCELLED &&
+	  s.error_code () != grpc::StatusCode::DEADLINE_EXCEEDED)
+	{
+	  report ("WatchBfd", s);
+	  return 1;
+	}
+
+      printf ("events %ld\n", n);
+      return 0;
+    }
+
+  set_deadline (&ctx);
+
+  if (args[0] == "echo" && args.size () == 7)
+    {
+      cradle::v1::BfdEcho req;
+
+      req.set_discr (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_local (args[2]);
+      req.set_peer (args[3]);
+      req.set_tx_us (strtoul (args[4].c_str (), nullptr, 0));
+      req.set_detect_mult (strtoul (args[5].c_str (), nullptr, 0));
+      req.set_oif (args[6]);
+      return report ("ArmBfdEcho", stub->ArmBfdEcho (&ctx, req, &reply));
+    }
+
+  if (args[0] == "detect" && args.size () == 3)
+    {
+      cradle::v1::BfdDetect req;
+
+      req.set_discr (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_detect_us (strtoul (args[2].c_str (), nullptr, 0));
+      return report ("ArmBfdDetect", stub->ArmBfdDetect (&ctx, req, &reply));
+    }
+
+  if ((args[0] == "no-echo" || args[0] == "no-detect") && args.size () == 2)
+    {
+      cradle::v1::BfdKey req;
+
+      req.set_discr (strtoul (args[1].c_str (), nullptr, 0));
+      if (args[0] == "no-echo")
+	return report ("DisarmBfdEcho", stub->DisarmBfdEcho (&ctx, req, &reply));
+      return report ("DisarmBfdDetect", stub->DisarmBfdDetect (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
 static int
 nexthop (Cradle::Stub *stub, const std::vector<std::string> &args)
 {
@@ -764,8 +1016,14 @@ nexthop (Cradle::Stub *stub, const std::vector<std::string> &args)
 	req.add_segs (value);
       else if (args[i] == "mode" && (value == "encaps" || value == "insert"))
 	req.set_encap_mode (value == "insert" ? 2 : 0);
+      else if (args[i] == "backup")
+	req.set_backup_id (strtoul (value.c_str (), nullptr, 0));
       else if (args[i] == "gtp")
 	req.set_gtp_dst (value);
+      else if (args[i] == "gtp-src")
+	req.set_gtp_src (value);
+      else if (args[i] == "teid")
+	req.set_gtp_teid (strtoul (value.c_str (), nullptr, 0));
       else if (args[i] == "vtep")
 	req.set_vxlan_vtep (value);
       else if (args[i] == "vni")
@@ -787,6 +1045,20 @@ static const std::vector<std::string> sid_behaviors = {
   "uA",	   "uA.lib",  "End.DT2U", "End.DT2M", "End.M",	  "End.Replace",   "End.X.Replace",
   "End.T", "End.DX4", "End.DX6",  "End.DX2",  "End.DX2V", "End.Replicate",
 };
+
+/* The number of a behaviour from its name, or from the number itself. */
+static int
+behavior_number (const std::string &name, uint32_t *behavior)
+{
+  char *end;
+
+  for (*behavior = 0; *behavior < sid_behaviors.size (); (*behavior)++)
+    if (sid_behaviors[*behavior] == name)
+      return 0;
+
+  *behavior = strtoul (name.c_str (), &end, 0);
+  return *end || end == name.c_str () ? -1 : 0;
+}
 
 /* "address" or "address/length" */
 template <typename Sid>
@@ -823,16 +1095,8 @@ sid (Cradle::Stub *stub, const std::vector<std::string> &args)
 
       set_sid (args[1], &req);
 
-      while (behavior < sid_behaviors.size () && sid_behaviors[behavior] != args[2])
-	behavior++;
-      if (behavior == sid_behaviors.size ())
-	{
-	  char *end;
-
-	  behavior = strtoul (args[2].c_str (), &end, 0);
-	  if (*end || end == args[2].c_str ())
-	    return usage ();
-	}
+      if (behavior_number (args[2], &behavior) < 0)
+	return usage ();
       req.set_behavior (behavior);
 
       for (size_t i = 3; i < args.size (); i++)
@@ -859,6 +1123,10 @@ sid (Cradle::Stub *stub, const std::vector<std::string> &args)
 	    req.set_lb_bits (strtoul (value.c_str (), nullptr, 0));
 	  else if (args[i] == "arg")
 	    req.set_arg_bits (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "node")
+	    req.set_ln_bits (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "fun")
+	    req.set_fun_bits (strtoul (value.c_str (), nullptr, 0));
 	  else
 	    return usage ();
 	  i++;
@@ -1462,6 +1730,14 @@ main (int argc, char **argv)
     return sid (stub.get (), args);
   if (command == "source" && args.size () == 1)
     return source (stub.get (), args[0]);
+  if (command == "replseg")
+    return replseg (stub.get (), args);
+  if (command == "mirror")
+    return mirror (stub.get (), args);
+  if (command == "pdr")
+    return pdr (stub.get (), args);
+  if (command == "bfd")
+    return bfd (stub.get (), args);
   if (command == "group")
     return group (stub.get (), args);
   if (command == "route")

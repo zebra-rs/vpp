@@ -37,7 +37,9 @@
  * everything else stops them.
  */
 
+#include <cradle/bfd.h>
 #include <cradle/cradle.h>
+#include <cradle/gtp.h>
 #include <cradle/irb.h>
 #include <cradle/l2.h>
 #include <cradle/l3.h>
@@ -701,11 +703,14 @@ l3_group_free (cradle_group_t *g)
   pool_put (lm->groups, g);
 }
 
+static void l3_pair_refresh (cradle_nexthop_t *nh);
+
 void
 cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
 {
   cradle_l3_main_t *lm = &cradle_l3_main;
   cradle_nexthop_t *nh = l3_nexthop_find (r->set_nexthop.id);
+  u32 old_backup_id;
   l3_err_t e;
 
   if (nh == 0)
@@ -740,8 +745,8 @@ cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
       vec_add1 (nh->labels, label);
     }
 
+  old_backup_id = nh->backup_id;
   nh->backup_id = r->set_nexthop.backup_id;
-  nh->encap = r->set_nexthop.encap;
   nh->epoch = lm->epoch;
 
   if (vec_len (nh->labels))
@@ -754,6 +759,24 @@ cradle_l3_set_nexthop (vlib_main_t *vm, cradle_req_t *r)
   if (cradle_irb_nexthop_set (vm, nh, r->set_nexthop.has_vxlan ? &r->set_nexthop.vxlan_vtep : 0,
 			      r->set_nexthop.vxlan_vni, r->set_nexthop.vxlan_rmac, &e) < 0)
     cradle_req_fail (r, e.status, e.msg);
+
+  if (cradle_gtp_nexthop_set (vm, nh, &r->set_nexthop.gtp_src,
+			      r->set_nexthop.has_gtp ? &r->set_nexthop.gtp_dst : 0,
+			      r->set_nexthop.gtp_teid, &e) < 0)
+    cradle_req_fail (r, e.status, e.msg);
+
+  /* it has another backup, or none: it is no longer one the old one
+     protects */
+  if (nh->has_pair && nh->backup_id != old_backup_id)
+    {
+      cradle_nexthop_t *b = l3_nexthop_find (old_backup_id);
+      u32 i;
+
+      if (b && (i = vec_search (b->protects, nh->id)) != ~0)
+	vec_del1 (b->protects, i);
+    }
+  if (nh->has_pair || vec_len (nh->protects))
+    l3_pair_refresh (nh);
 }
 
 void
@@ -772,16 +795,6 @@ cradle_l3_set_nexthop_group (vlib_main_t *vm, cradle_req_t *r)
   vec_reset_length (g->members);
   vec_add (g->members, r->set_nexthop_group.members, r->set_nexthop_group.n_members);
   g->epoch = lm->epoch;
-}
-
-static u8 *
-format_cradle_nh_encap (u8 *s, va_list *args)
-{
-  u32 encap = va_arg (*args, u32);
-
-  if (encap & CRADLE_NH_ENCAP_GTP)
-    return format (s, "a GTP-U tunnel");
-  return format (s, "nothing");
 }
 
 u8 *
@@ -817,10 +830,9 @@ format_cradle_nexthop (u8 *s, va_list *args)
 	s = format (s, ", which VPP did not take");
     }
   s = format (s, "%U", format_cradle_irb_nexthop, nh);
-  if (nh->encap)
-    s = format (s, " needs %U", format_cradle_nh_encap, (u32) nh->encap);
+  s = format (s, "%U", format_cradle_gtp_nexthop, nh);
   if (nh->backup_id)
-    s = format (s, " backup %u", nh->backup_id);
+    s = format (s, " backup %u%s", nh->backup_id, nh->has_pair ? ", in the FIB" : "");
   return format (s, ", %u routes", nh->n_routes);
 }
 
@@ -887,10 +899,9 @@ l3_nexthop_path (cradle_nexthop_t *nh, fib_protocol_t nh_proto, const cradle_tab
   path->frp_fib_index = ~0;
   path->frp_weight = 1;
 
-  if (nh->encap)
-    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
-		    "nexthop %u needs %U, which VPP does not do yet", nh->id,
-		    format_cradle_nh_encap, (u32) nh->encap);
+  if (nh->has_gtp)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "nexthop %u is a GTP-U tunnel, which a labelled packet is not sent in", nh->id);
 
   if (vec_len (nh->segs))
     return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
@@ -916,6 +927,275 @@ l3_nexthop_path (cradle_nexthop_t *nh, fib_protocol_t nh_proto, const cradle_tab
 		    nh->id);
 
   return 0;
+}
+
+/*
+ * A nexthop and its backup
+ *
+ * A nexthop with backup_id is one whose packets go to the backup once its
+ * interface is down. The FIB of VPP has no pair of a path and its backup,
+ * and has what makes one: of the paths of an entry those with the best
+ * preference which are resolved forward, and a path whose interface is down
+ * is not resolved.
+ *
+ * The two paths are not put in each route. A nexthop with a backup has an
+ * entry of its own, in a table of the plugin, under an address made of its
+ * id: its path, and the path of the backup with a worse preference. A route
+ * through the nexthop has one path, through that address. When the interface
+ * goes down the FIB makes the forwarding of that one entry anew, in the
+ * object the routes point to, and every route through the nexthop has
+ * switched with it, however many there are. The FIB then walks the routes,
+ * which no packet waits for.
+ *
+ * The labels of the two are on the paths of that entry. A backup with
+ * segments is a path through the address of its policy, see srv6.c; what
+ * that address gives depends on the family of the packet, which is why
+ * there is a table for the routes of each family.
+ *
+ * The entry is made when the first route of a family names the nexthop, so
+ * that the backup may be set after the nexthop. A nexthop whose backup is
+ * not there by then, or cannot be a path, is used without it.
+ */
+
+static void
+l3_pair_prefix (u32 id, fib_prefix_t *pfx)
+{
+  clib_memset (pfx, 0, sizeof (*pfx));
+  pfx->fp_proto = FIB_PROTOCOL_IP6;
+  pfx->fp_len = 128;
+  pfx->fp_addr.ip6.as_u8[0] = 0xfd;
+  pfx->fp_addr.ip6.as_u32[3] = clib_host_to_net_u32 (id);
+}
+
+/* They are made once and stay, as the tables of the policies do. */
+static void
+l3_pair_tables (void)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  if (lm->pair_fib_index[FIB_PROTOCOL_IP4] != ~0)
+    return;
+
+  lm->pair_fib_index[FIB_PROTOCOL_IP4] = fib_table_create_and_lock (
+    FIB_PROTOCOL_IP6, lm->fib_src, "cradle: a nexthop and its backup, for IPv4 routes");
+  lm->pair_fib_index[FIB_PROTOCOL_IP6] = fib_table_create_and_lock (
+    FIB_PROTOCOL_IP6, lm->fib_src, "cradle: a nexthop and its backup, for IPv6 routes");
+}
+
+/* A nexthop which can have such an entry: one to a gateway on an interface,
+   with labels or without. The others have a path of another kind, and
+   zebra-rs gives them no backup. */
+static int
+l3_nexthop_can_pair (const cradle_nexthop_t *nh)
+{
+  return nh->has_gateway && (nh->oif_index || nh->oif) && vec_len (nh->segs) == 0 &&
+	 !nh->irb_remote && !nh->has_gtp;
+}
+
+/* The labels of a path of such an entry. One to a gateway without a label
+   gets the label which says that there is none: a packet goes as it would
+   without, and what has a label of its own may take the path, see
+   l3_route_add(). */
+static fib_mpls_label_t *
+l3_pair_labels (const cradle_nexthop_t *nh)
+{
+  fib_mpls_label_t null = {
+    .fml_value = MPLS_IETF_IMPLICIT_NULL_LABEL,
+    .fml_mode = FIB_MPLS_LSP_MODE_PIPE,
+  };
+  fib_mpls_label_t *labels = 0;
+
+  if (vec_len (nh->labels))
+    return vec_dup (nh->labels);
+
+  vec_add1 (labels, null);
+  return labels;
+}
+
+static void
+l3_pair_remove (cradle_nexthop_t *nh)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_nexthop_t *b;
+  fib_prefix_t pfx;
+  u32 i;
+
+  if (!nh->has_pair)
+    return;
+
+  l3_pair_prefix (nh->id, &pfx);
+  for (i = 0; i < FIB_PROTOCOL_IP_MAX; i++)
+    if (nh->has_pair & (1 << i))
+      fib_table_entry_delete (lm->pair_fib_index[i], &pfx, lm->fib_src);
+
+  if ((b = l3_nexthop_find (nh->backup_id)) && (i = vec_search (b->protects, nh->id)) != ~0)
+    vec_del1 (b->protects, i);
+
+  nh->has_pair = 0;
+  lm->n_pairs--;
+}
+
+/* The path of the backup of a nexthop, for the routes of a family. */
+static int
+l3_pair_backup_path (const cradle_nexthop_t *nh, cradle_nexthop_t *b, fib_protocol_t route_proto,
+		     fib_route_path_t *backup, fib_entry_flag_t *eflags, l3_err_t *e)
+{
+  if (b == 0)
+    return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "nexthop %u: its backup, nexthop %u, is not set",
+		    nh->id, nh->backup_id);
+
+  if (vec_len (b->segs))
+    {
+      if (cradle_srv6_nexthop_path (b, route_proto, backup, e) < 0)
+	return -1;
+      /* see l3_route_add() */
+      *eflags |= FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
+    }
+  else if (!l3_nexthop_can_pair (b))
+    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
+		    "nexthop %u: its backup, nexthop %u, is not one to a gateway on an interface",
+		    nh->id, b->id);
+  else if (l3_nexthop_path (b, route_proto, 0, backup, e) < 0)
+    return -1;
+  else
+    backup->frp_label_stack = l3_pair_labels (b);
+
+  backup->frp_preference = 1;
+  return 0;
+}
+
+/* Makes the entry of a nexthop and its backup for the routes of a family,
+   or makes it anew. Where there is none yet and the backup cannot be had,
+   -1 with the error set: the nexthop is used as one without a backup. An
+   entry which is there has routes through it, and is made anew with the
+   path of the nexthop alone. */
+static int
+l3_pair_update (cradle_nexthop_t *nh, fib_protocol_t route_proto, l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_nexthop_t *b = l3_nexthop_find (nh->backup_id);
+  int is_there = (nh->has_pair & (1 << route_proto)) != 0;
+  fib_entry_flag_t eflags = FIB_ENTRY_FLAG_NONE;
+  fib_route_path_t path, backup;
+  int has_backup = 1;
+  fib_prefix_t pfx;
+
+  if (!l3_nexthop_can_pair (nh))
+    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
+		    "nexthop %u has a backup, and is not one to a gateway on an interface", nh->id);
+
+  if (l3_nexthop_path (nh, route_proto, 0, &path, e) < 0)
+    return -1;
+
+  if (l3_pair_backup_path (nh, b, route_proto, &backup, &eflags, e) < 0)
+    {
+      if (!is_there)
+	return -1;
+      log_warn ("%s: it is used without", e->msg);
+      has_backup = 0;
+    }
+
+  path.frp_label_stack = l3_pair_labels (nh);
+
+  l3_pair_tables ();
+  l3_pair_prefix (nh->id, &pfx);
+
+  vec_reset_length (lm->pair_paths);
+  vec_add1 (lm->pair_paths, path);
+  if (has_backup)
+    vec_add1 (lm->pair_paths, backup);
+  fib_table_entry_update (lm->pair_fib_index[route_proto], &pfx, lm->fib_src, eflags,
+			  lm->pair_paths);
+  vec_reset_length (lm->pair_paths); /* their labels are the FIB's now */
+
+  if (!nh->has_pair)
+    lm->n_pairs++;
+  nh->has_pair |= 1 << route_proto;
+  if (has_backup && vec_search (b->protects, nh->id) == ~0)
+    vec_add1 (b->protects, nh->id);
+  return 0;
+}
+
+/* The path of a route through a nexthop which has a backup, whose entry is
+   made if it is not there. -1 with the error set if the route has to go
+   through the nexthop as it would without a backup. */
+static int
+l3_pair_path (cradle_nexthop_t *nh, fib_protocol_t route_proto, fib_route_path_t *path, l3_err_t *e)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  fib_prefix_t pfx;
+
+  if (!(nh->has_pair & (1 << route_proto)) && l3_pair_update (nh, route_proto, e) < 0)
+    return -1;
+
+  l3_pair_prefix (nh->id, &pfx);
+
+  clib_memset (path, 0, sizeof (*path));
+  path->frp_proto = DPO_PROTO_IP6;
+  path->frp_addr = pfx.fp_addr;
+  path->frp_sw_if_index = ~0;
+  path->frp_fib_index = lm->pair_fib_index[route_proto];
+  path->frp_weight = 1;
+  return 0;
+}
+
+static int
+l3_path_is_pair (const fib_route_path_t *path)
+{
+  cradle_l3_main_t *lm = &cradle_l3_main;
+
+  return path->frp_proto == DPO_PROTO_IP6 && path->frp_sw_if_index == ~0 &&
+	 lm->pair_fib_index[FIB_PROTOCOL_IP4] != ~0 &&
+	 (path->frp_fib_index == lm->pair_fib_index[FIB_PROTOCOL_IP4] ||
+	  path->frp_fib_index == lm->pair_fib_index[FIB_PROTOCOL_IP6]);
+}
+
+/* The backup of the nexthop behind such a path has segments. */
+static int
+l3_pair_path_has_segs (const fib_route_path_t *path)
+{
+  cradle_nexthop_t *nh, *b;
+
+  if (!l3_path_is_pair (path))
+    return 0;
+
+  nh = l3_nexthop_find (clib_net_to_host_u32 (path->frp_addr.ip6.as_u32[3]));
+  return nh && (b = l3_nexthop_find (nh->backup_id)) && vec_len (b->segs);
+}
+
+/* A nexthop was set again: the entries it is in are made anew, its own and
+   those of the nexthops it is the backup of. An entry of a nexthop which is
+   no longer one to a gateway on an interface goes, and the routes through
+   it have no path until they are added again. */
+static void
+l3_pair_refresh (cradle_nexthop_t *nh)
+{
+  u32 *ids = vec_dup (nh->protects), *id, has = nh->has_pair;
+  cradle_nexthop_t *p;
+  l3_err_t e;
+
+  for (u32 i = 0; i < FIB_PROTOCOL_IP_MAX; i++)
+    if ((has & (1 << i)) && l3_pair_update (nh, i, &e) < 0)
+      {
+	log_warn ("%s", e.msg);
+	l3_pair_remove (nh);
+	break;
+      }
+
+  vec_foreach (id, ids)
+    {
+      if ((p = l3_nexthop_find (*id)) == 0)
+	continue;
+      has = p->has_pair;
+      for (u32 i = 0; i < FIB_PROTOCOL_IP_MAX; i++)
+	if ((has & (1 << i)) && l3_pair_update (p, i, &e) < 0)
+	  {
+	    log_warn ("%s", e.msg);
+	    l3_pair_remove (p);
+	    break;
+	  }
+    }
+  vec_free (ids);
 }
 
 static int
@@ -955,19 +1235,28 @@ l3_route_add_path (cradle_nexthop_t *nh, cradle_table_t *t, fib_protocol_t route
   const fib_mpls_label_t *labels = has_segs ? 0 : nh->labels;
   fib_route_path_t path, *p;
 
-  if (nh->encap)
-    return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
-		    "nexthop %u needs %U, which VPP does not do yet", nh->id,
-		    format_cradle_nh_encap, (u32) nh->encap);
+  if (nh->has_gtp && !nh->gtp)
+    return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
+		    "nexthop %u: VPP did not take its GTP-U tunnel", nh->id);
 
-  if (nh->irb_remote)
+  if (nh->gtp)
+    {
+      cradle_gtp_nexthop_path (nh, route_proto, &path);
+      labels = 0;
+    }
+  else if (nh->irb_remote)
     {
       cradle_irb_nexthop_path (nh, &path);
       labels = 0;
     }
+  else if (nh->backup_id && l3_pair_path (nh, route_proto, &path, e) == 0)
+    /* the labels are on the paths of the entry of the two */
+    labels = 0;
   else if (has_segs ? cradle_srv6_nexthop_path (nh, route_proto, &path, e) < 0 :
 		      l3_nexthop_path (nh, route_proto, t, &path, e) < 0)
     return -1;
+  else if (nh->backup_id)
+    lm->n_route_unprotected++;
 
   /* A path which is there twice is one path with twice the weight. The FIB
      tells two paths apart by their gateway and their interface, not by
@@ -1069,8 +1358,9 @@ l3_route_add (vlib_main_t *vm, const cradle_route_t *rt, l3_err_t *e)
      without a label is one no labelled packet may take. */
   if (rt->table_id == 0 && pfx.fp_len == (pfx.fp_proto == FIB_PROTOCOL_IP4 ? 32 : 128))
     vec_foreach (p, lm->paths)
-      if (p->frp_label_stack == 0 && p->frp_sw_if_index != ~0 &&
-	  !ip46_address_is_zero (&p->frp_addr))
+      if (p->frp_label_stack == 0 &&
+	  (l3_path_is_pair (p) ||
+	   (p->frp_sw_if_index != ~0 && !ip46_address_is_zero (&p->frp_addr))))
 	{
 	  fib_mpls_label_t null = {
 	    .fml_value = MPLS_IETF_IMPLICIT_NULL_LABEL,
@@ -1084,7 +1374,7 @@ l3_route_add (vlib_main_t *vm, const cradle_route_t *rt, l3_err_t *e)
      its own from a source it reaches through none. That check is not for
      these, as it is not for what VPP itself steers into a policy. */
   vec_foreach (p, lm->paths)
-    if (cradle_srv6_path_has_segs (p))
+    if (cradle_srv6_path_has_segs (p) || l3_pair_path_has_segs (p))
       {
 	eflags |= FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
 	break;
@@ -1321,9 +1611,10 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     .epoch = lm->epoch,
     .payload = DPO_PROTO_IP4,
   };
-  fib_route_path_t path = {};
+  fib_route_path_t path = {}, backup = {};
   u32 bd_sw_if_index = ~0;
-  cradle_nexthop_t *nh;
+  cradle_nexthop_t *nh, *b = 0;
+  int has_backup = 0;
   cradle_table_t *t;
   fib_prefix_t pfx;
   int rv = 0;
@@ -1369,6 +1660,11 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
 		    "label %u: nexthop %u routes into an L3 VNI, which a labelled packet cannot",
 		    new.label, new.nexthop_id);
+  else if (nh->has_gtp)
+    return l3_fail (
+      e, CRADLE_STATUS_INVALID_ARGUMENT,
+      "label %u: nexthop %u is a GTP-U tunnel, which a labelled packet is not sent in", new.label,
+      new.nexthop_id);
   else if (nh->has_gateway || nh->oif_index || nh->oif || vec_len (nh->labels))
     {
       new.kind = CRADLE_ILM_PATH;
@@ -1389,7 +1685,19 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   /* before anything is changed: the nexthop may not make a path, and the id
      may not be one of a bridge domain */
   if (new.kind == CRADLE_ILM_PATH)
-    rv = l3_nexthop_path (nh, FIB_PROTOCOL_IP4, t, &path, e);
+    {
+      rv = l3_nexthop_path (nh, FIB_PROTOCOL_IP4, t, &path, e);
+      /* a backup which cannot be a path of a label is left out */
+      if (rv == 0 && nh->backup_id && (b = l3_nexthop_find (nh->backup_id)) &&
+	  l3_nexthop_can_pair (b))
+	{
+	  l3_err_t be;
+
+	  has_backup = l3_nexthop_path (b, FIB_PROTOCOL_IP4, t, &backup, &be) == 0 &&
+		       backup.frp_sw_if_index != path.frp_sw_if_index;
+	  backup.frp_preference = 1;
+	}
+    }
   else if (new.kind == CRADLE_ILM_BRIDGE)
     rv = cradle_l2_label_join (vm, new.bd_id, &bd_sw_if_index, e);
 
@@ -1427,6 +1735,15 @@ l3_ilm_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
 	vec_reset_length (lm->paths);
 	path.frp_label_stack = l3_ilm_out_labels (nh);
 	vec_add1 (lm->paths, path);
+	/* The backup of the nexthop, for when its interface is down: a
+	   second path, which the FIB takes when the first is not resolved.
+	   Each label has its own, there is no entry of the two as a route
+	   has. */
+	if (has_backup)
+	  {
+	    backup.frp_label_stack = l3_ilm_out_labels (b);
+	    vec_add1 (lm->paths, backup);
+	  }
 	l3_ilm_prefix (&new, eos, &pfx);
 	fib_table_entry_update (lm->mpls_fib_index, &pfx, lm->fib_src, FIB_ENTRY_FLAG_NONE,
 				lm->paths);
@@ -1626,8 +1943,7 @@ l3_dump_nexthop (cradle_dump_entry_t *de, cradle_nexthop_t *nh)
     de->labels[i] = nh->labels[i].fml_value;
   de->nh_flags = (nh->is_ip6 ? CRADLE_NH_F_V6 : 0) | (nh->has_gateway ? 0 : CRADLE_NH_F_ONLINK) |
 		 (de->n_labels ? CRADLE_NH_F_MPLS : 0) |
-		 (vec_len (nh->segs) ? CRADLE_NH_F_SRV6 : 0) |
-		 (nh->encap & CRADLE_NH_ENCAP_GTP ? CRADLE_NH_F_GTP : 0);
+		 (vec_len (nh->segs) ? CRADLE_NH_F_SRV6 : 0) | (nh->has_gtp ? CRADLE_NH_F_GTP : 0);
 }
 
 /* One part of the routes of a family in a table, from the FIB entry which
@@ -1837,6 +2153,8 @@ cradle_l3_add_stats (cradle_req_t *r)
     { "tables", pool_elts (lm->tables) },
     { "ports", pool_elts (lm->ports) },
     { "route_adds", lm->n_route_adds },
+    { "routes_unprotected", lm->n_route_unprotected },
+    { "nexthop_pairs", lm->n_pairs },
     { "route_dels", lm->n_route_dels },
     { "route_dels_absent", lm->n_route_dels_absent },
     { "route_skips", lm->n_route_skips },
@@ -1867,6 +2185,12 @@ cradle_l3_add_stats (cradle_req_t *r)
   if (cradle_irb_add_stats (r) < 0)
     return -1;
 
+  if (cradle_gtp_add_stats (r) < 0)
+    return -1;
+
+  if (cradle_bfd_add_stats (r) < 0)
+    return -1;
+
   if (cradle_xc_add_stats (r) < 0)
     return -1;
 
@@ -1884,9 +2208,11 @@ cradle_l3_is_empty (void)
 
   return lm->n_routes[FIB_PROTOCOL_IP4] + lm->n_routes[FIB_PROTOCOL_IP6] + pool_elts (lm->ilms) +
 	     pool_elts (cradle_srv6_main.sids) + pool_elts (lm->nexthops) + pool_elts (lm->groups) +
-	     pool_elts (lm->tables) + pool_elts (lm->ports) ==
+	     pool_elts (lm->tables) + pool_elts (lm->ports) + pool_elts (cradle_srv6_main.mirrors) +
+	     pool_elts (cradle_srv6_main.repl_segs) ==
 	   0 &&
-	 cradle_l2_is_empty () && cradle_irb_is_empty () && cradle_xc_is_empty ();
+	 cradle_l2_is_empty () && cradle_irb_is_empty () && cradle_xc_is_empty () &&
+	 cradle_gtp_is_empty ();
 }
 
 void
@@ -1956,12 +2282,21 @@ l3_flush_step (vlib_main_t *vm, f64 deadline)
   pool_free (lm->ilms);
   hash_free (lm->ilm_by_label);
 
+  /* the entries of the nexthops which have a backup, before the policies a
+     backup may be */
+  pool_foreach (nh, lm->nexthops)
+    l3_pair_remove (nh);
+
   /* the SIDs, and with the nexthops the policies of their segments */
   cradle_srv6_flush (vm);
+  /* the tunnels which come in, and with the nexthops those which go out */
+  cradle_gtp_flush (vm);
 
   pool_foreach (nh, lm->nexthops)
     {
+      vec_free (nh->protects);
       cradle_srv6_nexthop_free (nh);
+      cradle_gtp_nexthop_free (nh);
       cradle_irb_nexthop_free (vm, nh);
       vec_free (nh->oif);
       vec_free (nh->labels);
@@ -2040,8 +2375,22 @@ l3_nexthop_free (cradle_nexthop_t *nh)
 {
   cradle_l3_main_t *lm = &cradle_l3_main;
 
+  /* its own entry, and it is the backup of none any more */
+  l3_pair_remove (nh);
+  while (vec_len (nh->protects))
+    {
+      cradle_nexthop_t *p = l3_nexthop_find (nh->protects[0]);
+
+      if (p && p->has_pair)
+	l3_pair_remove (p);
+      else
+	vec_del1 (nh->protects, 0);
+    }
+  vec_free (nh->protects);
+
   hash_unset (lm->nexthop_by_id, nh->id);
   cradle_srv6_nexthop_free (nh);
+  cradle_gtp_nexthop_free (nh);
   cradle_irb_nexthop_free (vlib_get_main (), nh);
   vec_free (nh->oif);
   vec_free (nh->labels);
@@ -2074,6 +2423,7 @@ l3_epoch_restart (void)
   pool_foreach (port, lm->ports)
     port->epoch = 0;
   cradle_srv6_epoch_restart ();
+  cradle_gtp_epoch_restart ();
   cradle_l2_epoch_restart ();
 
   lm->epoch = 0;
@@ -2156,7 +2506,8 @@ l3_table_is_unused (cradle_table_t *t)
     if (ilm->kind == CRADLE_ILM_LOOKUP && ilm->table_id == t->table_id)
       return 0;
 
-  if (cradle_srv6_table_is_used (t->table_id) || cradle_irb_table_is_used (t->table_id))
+  if (cradle_srv6_table_is_used (t->table_id) || cradle_irb_table_is_used (t->table_id) ||
+      cradle_gtp_table_is_used (t->table_id))
     return 0;
 
   FOR_EACH_FIB_IP_PROTOCOL (fproto)
@@ -2195,6 +2546,7 @@ l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
 
   /* and the SIDs, counted with them as well */
   r->resync_end.routes += cradle_srv6_sweep (vm, lm->epoch);
+  r->resync_end.routes += cradle_gtp_sweep (vm, lm->epoch);
 
   /* and the cross-connects */
   r->resync_end.routes += cradle_xc_sweep (vm, lm->epoch);
@@ -2241,6 +2593,16 @@ l3_sweep_rest (vlib_main_t *vm, cradle_req_t *r)
     vec_foreach (id, g->members)
       if ((nh = l3_nexthop_find (*id)))
 	nh->epoch = lm->epoch;
+
+  /* and the backup of a nexthop which stays */
+  pool_foreach (nh, lm->nexthops)
+    if ((nh->epoch == lm->epoch || nh->n_routes) && nh->backup_id)
+      {
+	cradle_nexthop_t *b = l3_nexthop_find (nh->backup_id);
+
+	if (b)
+	  b->epoch = lm->epoch;
+      }
 
   vec_reset_length (stale);
   pool_foreach (nh, lm->nexthops)
@@ -2325,6 +2687,7 @@ cradle_l3_start (vlib_main_t *vm)
 
   lm->port_by_name = hash_create_string (0, sizeof (uword));
   lm->mpls_fib_index = ~0;
+  lm->pair_fib_index[FIB_PROTOCOL_IP4] = lm->pair_fib_index[FIB_PROTOCOL_IP6] = ~0;
 
   /* The functions of linux-cp are in a library which its plugin brings.
      They are looked up, not linked, so that this plugin loads without it. */

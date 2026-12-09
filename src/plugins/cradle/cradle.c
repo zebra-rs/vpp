@@ -12,9 +12,11 @@
  * work.
  */
 
+#include <cradle/bfd.h>
 #include <cradle/cradle.h>
 #include <cradle/es.h>
 #include <cradle/etree.h>
+#include <cradle/gtp.h>
 #include <cradle/l2.h>
 #include <cradle/l3.h>
 #include <cradle/srv6.h>
@@ -152,6 +154,28 @@ format_cradle_op (u8 *s, va_list *args)
       return format (s, "SetEtreeRemote");
     case CRADLE_OP_SET_ETREE_ROOT_ONLY:
       return format (s, "SetEtreeRootOnly");
+    case CRADLE_OP_SET_REPL_SEG:
+      return format (s, "SetReplSeg");
+    case CRADLE_OP_DEL_REPL_SEG:
+      return format (s, "DelReplSeg");
+    case CRADLE_OP_ADD_MIRROR_ROUTE:
+      return format (s, "AddMirrorRoute");
+    case CRADLE_OP_DEL_MIRROR_ROUTE:
+      return format (s, "DelMirrorRoute");
+    case CRADLE_OP_ADD_GTP_PDR:
+      return format (s, "AddGtpPdr");
+    case CRADLE_OP_DEL_GTP_PDR:
+      return format (s, "DelGtpPdr");
+    case CRADLE_OP_ARM_BFD_ECHO:
+      return format (s, "ArmBfdEcho");
+    case CRADLE_OP_DISARM_BFD_ECHO:
+      return format (s, "DisarmBfdEcho");
+    case CRADLE_OP_ARM_BFD_DETECT:
+      return format (s, "ArmBfdDetect");
+    case CRADLE_OP_DISARM_BFD_DETECT:
+      return format (s, "DisarmBfdDetect");
+    case CRADLE_OP_WATCH_BFD:
+      return format (s, "WatchBfd");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -372,10 +396,48 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
     case CRADLE_OP_SET_ETREE_ROOT_ONLY:
       cradle_etree_set_root_only (vm, r);
       break;
+    case CRADLE_OP_SET_REPL_SEG:
+      cradle_srv6_set_repl_seg (vm, r);
+      break;
+    case CRADLE_OP_DEL_REPL_SEG:
+      cradle_srv6_del_repl_seg (vm, r);
+      break;
+    case CRADLE_OP_ADD_MIRROR_ROUTE:
+      cradle_srv6_add_mirror_route (vm, r);
+      break;
+    case CRADLE_OP_DEL_MIRROR_ROUTE:
+      cradle_srv6_del_mirror_route (vm, r);
+      break;
+    case CRADLE_OP_ADD_GTP_PDR:
+      cradle_gtp_add_pdr (vm, r);
+      break;
+    case CRADLE_OP_DEL_GTP_PDR:
+      cradle_gtp_del_pdr (vm, r);
+      break;
+    case CRADLE_OP_ARM_BFD_ECHO:
+      cradle_bfd_arm_echo (vm, r);
+      break;
+    case CRADLE_OP_DISARM_BFD_ECHO:
+      cradle_bfd_disarm_echo (vm, r);
+      break;
+    case CRADLE_OP_ARM_BFD_DETECT:
+      cradle_bfd_arm_detect (vm, r);
+      break;
+    case CRADLE_OP_DISARM_BFD_DETECT:
+      cradle_bfd_disarm_detect (vm, r);
+      break;
     case CRADLE_OP_WATCH_FDB:
       /* it comes back for its next part, which is a call again */
       r->is_started = 0;
       if (!cradle_l2_watch_fdb (vm, r))
+	{
+	  cm->n_ok++;
+	  return CRADLE_CALL_KEPT;
+	}
+      break;
+    case CRADLE_OP_WATCH_BFD:
+      r->is_started = 0;
+      if (!cradle_bfd_watch (vm, r))
 	{
 	  cm->n_ok++;
 	  return CRADLE_CALL_KEPT;
@@ -421,6 +483,13 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
  * probes the plugin, and asks what it can do, before it takes it over. It
  * also watches what is learned from before it programs anything.
  *
+ * The calls of BFD decide nothing either. A session of BFD is not a part of
+ * what a client programs and syncs again: it arms one when the session is
+ * up, whenever that is, and a client which is new may do so before it has
+ * said what becomes of the rest. Each session is of the client which armed
+ * it, and those of other clients go when a new client takes over, see
+ * cradle_bfd_client_changed().
+ *
  * A call without the number belongs to the session there is: a tool, or a
  * client which does not know of this.
  *
@@ -430,17 +499,26 @@ static int
 cradle_op_only_reads (u32 op)
 {
   return op == CRADLE_OP_GET_STATS || op == CRADLE_OP_GET_FIB_SUMMARY || op == CRADLE_OP_DUMP ||
-	 op == CRADLE_OP_WATCH_FDB;
+	 op == CRADLE_OP_WATCH_FDB || op == CRADLE_OP_WATCH_BFD;
+}
+
+static int
+cradle_op_is_bfd (u32 op)
+{
+  return op == CRADLE_OP_ARM_BFD_ECHO || op == CRADLE_OP_DISARM_BFD_ECHO ||
+	 op == CRADLE_OP_ARM_BFD_DETECT || op == CRADLE_OP_DISARM_BFD_DETECT;
 }
 
 static int
 cradle_session_check (cradle_main_t *cm, cradle_req_t *r)
 {
-  if (r->client == 0 || r->client == cm->client || cradle_op_only_reads (r->op))
+  if (r->client == 0 || r->client == cm->client || cradle_op_only_reads (r->op) ||
+      cradle_op_is_bfd (r->op))
     return 0;
 
   cm->client = r->client;
   cm->n_sessions++;
+  cradle_bfd_client_changed (vlib_get_main (), r->client);
 
   if (cradle_l3_is_empty ())
     {
@@ -536,7 +614,9 @@ cradle_slice (vlib_main_t *vm, cradle_main_t *cm)
 
       /* out of the queue before it is linked into another list */
       cradle_pending_pop (cm);
-      if (rv == CRADLE_CALL_KEPT)
+      if (rv == CRADLE_CALL_KEPT && r->op == CRADLE_OP_WATCH_BFD)
+	cradle_bfd_watch_keep (r);
+      else if (rv == CRADLE_CALL_KEPT)
 	cradle_l2_watch_keep (r);
       else
 	{
@@ -823,6 +903,7 @@ cradle_exit (vlib_main_t *vm)
 	oldest = r;
     }
   cradle_l2_watch_end (CRADLE_STATUS_UNAVAILABLE, "VPP is stopping", &newest, &oldest);
+  cradle_bfd_watch_end (CRADLE_STATUS_UNAVAILABLE, "VPP is stopping", &newest, &oldest);
 
   if (newest)
     cradle_queue_push_list (&cm->bridge.replies, newest, oldest);

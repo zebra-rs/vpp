@@ -9,6 +9,8 @@ features:
   - MPLS labels on a nexthop, pipe or uniform TTL
   - Incoming MPLS labels (AddIlm, DelIlm), swapped, popped at the penultimate hop, popped into a table for IPv4 and IPv6 alike, or popped into a bridge domain
   - SRv6 local SIDs (AddLocalSid, DelLocalSid) as local SIDs of VPP, with End.DT46, End.DT2U, End.DT2M and End.DX2 as behaviours of the plugin
+  - The flavors USP and USD of End, End.T and uN, a uN with a table, and End and End.X with REPLACE-C-SID (RFC 9800), as a behaviour of the plugin
+  - Fast reroute, the backup of a nexthop (backup_id) as a path of the FIB which VPP takes by itself when the interface goes down, with labels or with inserted segments (TI-LFA)
   - SRv6 segments on a nexthop, as an SR policy of VPP, encapsulated or inserted; SetSrv6EncapSource
   - Bridged ports and bridge domains (SetPort, SetL2Domain), with what VPP learns streamed to the client (WatchFdb, FlushFdb)
   - EVPN over VXLAN, one VXLAN tunnel for each remote VTEP of a bridge domain (SetVni, SetVtepSource, AddFdbRemote, AddFdbLocal, AddReplSlot)
@@ -21,7 +23,11 @@ features:
   - Dump of routes, labels, SIDs, nexthops and bridged addresses, GetFibSummary, GetStats
   - GetCapabilities
   - A restarted client takes over what the last one programmed and removes what it did not send again (ResyncBegin, ResyncEnd), or starts from nothing
-  - The other RPCs answer UNIMPLEMENTED
-description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++, so that zebra-rs programs the FIB and the bridge domains of VPP without a daemon in between. The calls are handed to the main thread and executed there in slices. Interfaces are those of Linux, found through linux-cp; linux-nl runs next to it with no-route-sync. EVPN over VXLAN needs the vxlan plugin."
+  - Replication segments (RFC 9524), End.Replicate and its branches (SetReplSeg, DelReplSeg), as a behaviour of the plugin
+  - Egress protection (RFC 9563), End.M and the mirror routes of its context (AddMirrorRoute, DelMirrorRoute), as a behaviour of the plugin
+  - GTP-U tunnels, a nexthop which puts a packet in one and rules which take the packets of one out (AddGtpPdr, DelGtpPdr), without the gtpu plugin
+  - The Echo function and the detection time of a session of BFD of the client (ArmBfdEcho, ArmBfdDetect, WatchBfd), without the bfd plugin
+  - The RPCs of the Kubernetes part, and End.B6.Encaps, answer UNIMPLEMENTED
+description: "Serves the cradle.v1 gRPC contract of zebra-rs from inside VPP with grpc++, so that zebra-rs programs the FIB and the bridge domains of VPP without a daemon in between. The calls are handed to the main thread and executed there in slices. Interfaces are those of Linux, found through linux-cp; linux-nl runs next to it with no-route-sync. EVPN over VXLAN needs the vxlan plugin. GTP-U and BFD take UDP ports 2152 and 3784 while they are used, which the gtpu and bfd plugins of VPP must not have."
 state: experimental
 properties: [CLI]

@@ -8,6 +8,8 @@
 #include <cradle/l3.h>
 #include <cradle/relay.h>
 #include <cradle/srv6.h>
+#include <cradle/bfd.h>
+#include <cradle/gtp.h>
 #include <cradle/xc.h>
 
 static void
@@ -52,10 +54,45 @@ static void
 show_cradle_sids (vlib_main_t *vm)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_repl_seg_t *seg;
+  cradle_mirror_t *m;
   cradle_sid_t *sid;
 
   pool_foreach (sid, tm->sids)
     vlib_cli_output (vm, "SID %U", format_cradle_sid, sid);
+  pool_foreach (seg, tm->repl_segs)
+    vlib_cli_output (vm, "replication segment %U", format_cradle_repl_seg, seg);
+  pool_foreach (m, tm->mirrors)
+    vlib_cli_output (vm, "mirror route %U", format_cradle_mirror, m);
+}
+
+static void
+show_cradle_gtp (vlib_main_t *vm)
+{
+  cradle_gtp_main_t *gm = &cradle_gtp_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_gtp_pdr_t *pdr;
+  cradle_nexthop_t *nh;
+
+  pool_foreach (nh, lm->nexthops)
+    if (nh->has_gtp)
+      vlib_cli_output (vm, "nexthop %u:%U", nh->id, format_cradle_gtp_nexthop, nh);
+  pool_foreach (pdr, gm->pdrs)
+    vlib_cli_output (vm, "tunnel %U", format_cradle_gtp_pdr, pdr);
+}
+
+static void
+show_cradle_bfd (vlib_main_t *vm)
+{
+  cradle_bfd_main_t *bm = &cradle_bfd_main;
+  cradle_bfd_detect_t *d;
+  cradle_bfd_echo_t *e;
+
+  pool_foreach (e, bm->echos)
+    vlib_cli_output (vm, "session %U", format_cradle_bfd_echo, e);
+  pool_foreach (d, bm->detects)
+    vlib_cli_output (vm, "session %U", format_cradle_bfd_detect, d);
+  vlib_cli_output (vm, "%u watch, %lu events", bm->n_watchers, bm->event_seq);
 }
 
 static clib_error_t *
@@ -66,6 +103,8 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   cradle_srv6_main_t *tm = &cradle_srv6_main;
   cradle_l2_main_t *l2m = &cradle_l2_main;
   cradle_xc_main_t *xm = &cradle_xc_main;
+  cradle_gtp_main_t *gm = &cradle_gtp_main;
+  cradle_bfd_main_t *bm = &cradle_bfd_main;
   u32 state = cm->is_started ? cradle_bridge_get_state (&cm->bridge) : CRADLE_SERVER_STOPPED;
 
   if (unformat (input, "nexthops"))
@@ -98,6 +137,16 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (unformat (input, "relays"))
     {
       cradle_relay_show (vm);
+      return 0;
+    }
+  if (unformat (input, "gtp"))
+    {
+      show_cradle_gtp (vm);
+      return 0;
+    }
+  if (unformat (input, "bfd"))
+    {
+      show_cradle_bfd (vm);
       return 0;
     }
 
@@ -147,8 +196,21 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   vlib_cli_output (vm, "SIDs:          %u, %lu set, %lu deleted, %lu not there, %lu failed",
 		   pool_elts (tm->sids), tm->n_sid_adds, tm->n_sid_dels, tm->n_sid_dels_absent,
 		   tm->n_sid_errors);
+  if (pool_elts (tm->repl_segs) || tm->n_repl_seg_sets || tm->n_repl_seg_errors)
+    vlib_cli_output (vm, "               %u replication segments, %lu set, %lu deleted, %lu failed",
+		     pool_elts (tm->repl_segs), tm->n_repl_seg_sets, tm->n_repl_seg_dels,
+		     tm->n_repl_seg_errors);
+  if (pool_elts (tm->mirrors) || tm->n_mirror_adds || tm->n_mirror_errors)
+    vlib_cli_output (vm,
+		     "               %u mirror routes in %u contexts, %lu set, %lu deleted, "
+		     "%lu failed",
+		     pool_elts (tm->mirrors), pool_elts (tm->mirror_ctxs), tm->n_mirror_adds,
+		     tm->n_mirror_dels, tm->n_mirror_errors);
   vlib_cli_output (vm, "nexthops:      %u, %u groups", pool_elts (lm->nexthops),
 		   pool_elts (lm->groups));
+  if (lm->n_pairs || lm->n_route_unprotected)
+    vlib_cli_output (vm, "               %u with their backup in the FIB, %lu routes without one",
+		     lm->n_pairs, lm->n_route_unprotected);
   if (tm->n_policy_adds || tm->n_policy_errors || tm->has_encap_source)
     {
       u8 *s = format (0, "               %u with segments, %lu failed", tm->n_policies,
@@ -182,6 +244,27 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (pool_elts (xm->xcs) || xm->n_adds || xm->n_errors)
     vlib_cli_output (vm, "xconnects:     %u, %lu set, %lu deleted, %lu not there, %lu failed",
 		     pool_elts (xm->xcs), xm->n_adds, xm->n_dels, xm->n_dels_absent, xm->n_errors);
+  if (pool_elts (gm->tunnels) || pool_elts (gm->pdrs) || gm->n_tunnel_errors || gm->n_pdr_adds ||
+      gm->n_pdr_errors)
+    vlib_cli_output (vm,
+		     "GTP-U:         %u nexthops with a tunnel, %lu failed; %u tunnels which come "
+		     "in, %lu set, %lu deleted, %lu failed",
+		     pool_elts (gm->tunnels), gm->n_tunnel_errors, pool_elts (gm->pdrs),
+		     gm->n_pdr_adds, gm->n_pdr_dels, gm->n_pdr_errors);
+  if (bm->n_echo_arms || bm->n_detect_arms || bm->n_watches || bm->n_echo_errors ||
+      bm->n_detect_errors)
+    {
+      vlib_cli_output (vm,
+		       "BFD:           %u sessions with Echo, %lu armed, %lu disarmed, %lu failed, "
+		       "%lu sent, %lu not sent, %lu went down",
+		       pool_elts (bm->echos), bm->n_echo_arms, bm->n_echo_disarms,
+		       bm->n_echo_errors, bm->n_echo_tx, bm->n_echo_tx_errors, bm->n_echo_downs);
+      vlib_cli_output (vm,
+		       "               %u sessions watched, %lu armed, %lu disarmed, %lu failed, "
+		       "%lu went down; %u watch",
+		       pool_elts (bm->detects), bm->n_detect_arms, bm->n_detect_disarms,
+		       bm->n_detect_errors, bm->n_detect_downs, bm->n_watchers);
+    }
   vlib_cli_output (vm, "neighbours:    %lu set", lm->n_neighbor_sets);
   vlib_cli_output (vm, "flushes:       %lu, %lu routes removed%s", lm->n_flushes,
 		   lm->n_flushed_routes, lm->is_flushing ? ", one is at work" : "");
@@ -196,6 +279,6 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 
 VLIB_CLI_COMMAND (show_cradle_command, static) = {
   .path = "show cradle",
-  .short_help = "show cradle [nexthops|ports|sids|l2|fdb|relays]",
+  .short_help = "show cradle [nexthops|ports|sids|l2|fdb|relays|gtp|bfd]",
   .function = show_cradle_command_fn,
 };
