@@ -11,7 +11,9 @@
  *    VPP which does the same. One behaviour VPP does not have: End.DT46, the
  *    SID of a VRF whichever family the packet in it is of. It is a behaviour
  *    of this plugin, registered with the SRv6 of VPP as its plugins are; the
- *    node the packets go through is in srv6_node.c.
+ *    node the packets go through is in srv6_node.c. So are the SIDs of a
+ *    bridge domain, and an endpoint which does what the one of VPP does not,
+ *    see cradle_srv6_end_t.
  *
  *  - A nexthop with segments is an SR policy of VPP. A policy is named by an
  *    address, its binding SID, and VPP steers a prefix into a policy with a
@@ -92,6 +94,8 @@ format_cradle_sid (u8 *s, va_list *args)
     s = format (s, " table %u", sid->table_id);
   if (sid->has_bd)
     s = format (s, " bridge domain %u", sid->table_id);
+  if (sid->behavior == CRADLE_SRV6_BH_END_M)
+    s = format (s, " context %u", sid->table_id);
   if (sid->is_xc)
     s = format (s, " of a cross-connect, at %U", format_vnet_sw_if_index_name, vnet_get_main (),
 		sid->sw_if_index);
@@ -103,8 +107,14 @@ format_cradle_sid (u8 *s, va_list *args)
     s = format (s, " ifindex %u", sid->oif_index);
   if (sid->nexthop_id)
     s = format (s, " nexthop %u", sid->nexthop_id);
+  if (sid->csid_bits)
+    s = format (s, " C-SID %u bits", sid->csid_bits);
   if (sid->flavors & CRADLE_SRV6_FLAVOR_PSP)
     s = format (s, " psp");
+  if (sid->flavors & CRADLE_SRV6_FLAVOR_USP)
+    s = format (s, " usp");
+  if (sid->flavors & CRADLE_SRV6_FLAVOR_USD)
+    s = format (s, " usd");
   return s;
 }
 
@@ -306,8 +316,162 @@ const static char *const *const srv6_dt2_nodes[DPO_PROTO_NUM] = {
 };
 
 /*
+ * An endpoint with what the one of VPP does not do. VPP has End, End.T and
+ * the micro-SID uN, which take the next segment of a routing header, or the
+ * next micro-SID of the address. Three things they do not do, and the node
+ * of srv6_node.c does:
+ *
+ *  - A packet which comes with no segment left, or with no routing header.
+ *    VPP drops it. With the flavor USD the packet which is in it is taken
+ *    out and looked up, as at a SID of a VRF. Otherwise the packet is for
+ *    this router, an echo request say, and with the flavor USP the routing
+ *    header is taken off first.
+ *
+ *  - A micro-SID with a table: the last one of an address, which takes the
+ *    next segment of the routing header, has it looked up in that table, as
+ *    End.T does.
+ *
+ *  - REPLACE-C-SID (RFC 9800): the SID is a block, a C-SID and an argument,
+ *    and a segment of the routing header is a container of C-SIDs. The
+ *    argument is the place in the container of the C-SID which is in the
+ *    address: the next one is copied over it, and the block stays. With an
+ *    adjacency, End.X, the packet then goes to the neighbour.
+ *
+ * A SID is one of VPP's own wherever VPP does all it is asked for.
+ */
+
+static int
+srv6_end_creation (ip6_sr_localsid_t *ls)
+{
+  cradle_srv6_end_t *d = ls->plugin_mem;
+  fib_protocol_t fproto;
+
+  if (d == 0)
+    return -1;
+
+  d->adj = ADJ_INDEX_INVALID;
+  /* End.M has the table of its context, and End.Replicate none */
+  if (d->kind == CRADLE_SRV6_END_KIND_M || d->kind == CRADLE_SRV6_END_KIND_REPLICATE)
+    return 0;
+
+  FOR_EACH_FIB_IP_PROTOCOL (fproto)
+  d->fib_index[fproto] = fib_table_find (fproto, d->table_id);
+  if (d->is_x)
+    d->adj = adj_nbr_add_or_lock (FIB_PROTOCOL_IP6, VNET_LINK_IP6, &d->nh, d->sw_if_index);
+
+  if (d->fib_index[FIB_PROTOCOL_IP4] == ~0 || d->fib_index[FIB_PROTOCOL_IP6] == ~0 ||
+      (d->is_x && d->adj == ADJ_INDEX_INVALID))
+    {
+      if (d->adj != ADJ_INDEX_INVALID)
+	adj_unlock (d->adj);
+      /* VPP forgets the SID and with it this */
+      clib_mem_free (d);
+      ls->plugin_mem = 0;
+      return -1;
+    }
+
+  return 0;
+}
+
+static int
+srv6_end_removal (ip6_sr_localsid_t *ls)
+{
+  cradle_srv6_end_t *d = ls->plugin_mem;
+
+  if (d->adj != ADJ_INDEX_INVALID)
+    adj_unlock (d->adj);
+  clib_mem_free (d);
+  ls->plugin_mem = 0;
+  return 0;
+}
+
+static u8 *
+format_srv6_end_flavors (u8 *s, va_list *args)
+{
+  u32 flavors = va_arg (*args, u32);
+
+  if (flavors & CRADLE_SRV6_FLAVOR_PSP)
+    s = format (s, " psp");
+  if (flavors & CRADLE_SRV6_FLAVOR_USP)
+    s = format (s, " usp");
+  if (flavors & CRADLE_SRV6_FLAVOR_USD)
+    s = format (s, " usd");
+  return s;
+}
+
+/* "show sr localsids", and the object of the FIB */
+static u8 *
+format_srv6_end (u8 *s, va_list *args)
+{
+  cradle_srv6_end_t *d = va_arg (*args, void *);
+
+  switch (d->kind)
+    {
+    case CRADLE_SRV6_END_KIND_UN:
+      s = format (s, "uN, a micro-SID of %u bits behind a block of %u",
+		  (d->sid_bytes - d->lb_bytes) * 8, d->lb_bytes * 8);
+      break;
+    case CRADLE_SRV6_END_KIND_REP:
+      s = format (s, "End%s with REPLACE-C-SID, a C-SID of %u bits behind a block of %u",
+		  d->is_x ? ".X" : "", d->csid_bytes * 8, d->lb_bytes * 8);
+      break;
+    case CRADLE_SRV6_END_KIND_M:
+      return format (s, "End.M, the mirror routes of context %u", d->table_id);
+    case CRADLE_SRV6_END_KIND_REPLICATE:
+      return format (s, "End.Replicate");
+    default:
+      s = format (s, "%s", d->has_table ? "End.T" : "End");
+    }
+
+  if (d->has_table)
+    s = format (s, ", table %u", d->table_id);
+  if (d->is_x)
+    s = format (s, ", to %U at %U", format_ip6_address, &d->nh.ip6, format_vnet_sw_if_index_name,
+		vnet_get_main (), d->sw_if_index);
+  if (d->flavors)
+    s = format (s, ", flavors%U", format_srv6_end_flavors, (u32) d->flavors);
+  return s;
+}
+
+/* The SIDs of this kind are those of a client: what such a SID is depends
+   on more than a line of the CLI says. */
+static uword
+unformat_srv6_end (unformat_input_t *input, va_list *args)
+{
+  return 0;
+}
+
+static u8 *
+format_srv6_end_dpo (u8 *s, va_list *args)
+{
+  index_t index = va_arg (*args, index_t);
+  CLIB_UNUSED (u32 indent) = va_arg (*args, u32);
+  ip6_sr_localsid_t *ls = pool_elt_at_index (sr_main.localsids, index);
+
+  return format (s, "cradle-srv6-end: %U", format_srv6_end, ls->plugin_mem);
+}
+
+const static dpo_vft_t srv6_end_dpo_vft = {
+  .dv_lock = srv6_dt46_dpo_lock,
+  .dv_unlock = srv6_dt46_dpo_unlock,
+  .dv_format = format_srv6_end_dpo,
+};
+
+const static char *const srv6_end_ip6_nodes[] = {
+  "cradle-srv6-end",
+  NULL,
+};
+
+const static char *const *const srv6_end_nodes[DPO_PROTO_NUM] = {
+  [DPO_PROTO_IP6] = srv6_end_ip6_nodes,
+};
+
+/*
  * Local SIDs
  */
+
+static cradle_mirror_ctx_t *srv6_mirror_ctx_ref (u32 id);
+static void srv6_mirror_ctx_unref (u32 id);
 
 static void
 srv6_sid_key (const ip6_address_t *addr, u8 len, srv6_sid_key_t *key)
@@ -344,6 +508,8 @@ srv6_sid_remove (cradle_sid_t *sid)
 	     rv);
   if (sid->has_bd)
     cradle_l2_sid_leave (vlib_get_main (), sid->table_id);
+  if (sid->behavior == CRADLE_SRV6_BH_END_M)
+    srv6_mirror_ctx_unref (sid->table_id);
 
   srv6_sid_key (&sid->addr, sid->len, &key);
   if ((hp = hash_get_pair_mem (tm->sid_by_key, &key)))
@@ -363,7 +529,10 @@ typedef struct
   u32 sw_if_index; /* of an adjacency, or the id of the table of the behaviours with one */
   ip46_address_t nh;
   int usid_len;
+  cradle_srv6_end_t end; /* of the endpoint of the plugin */
 } srv6_sid_args_t;
+
+#define SRV6_FLAVORS_LAST (CRADLE_SRV6_FLAVOR_USP | CRADLE_SRV6_FLAVOR_USD)
 
 /* The adjacency of a SID: the neighbour it names with the interface it
    names, or those of the nexthop it names. */
@@ -429,6 +598,44 @@ srv6_sid_table (vlib_main_t *vm, cradle_sid_t *sid, srv6_sid_args_t *a, l3_err_t
   return 0;
 }
 
+/* The SID is an endpoint of the plugin, see cradle_srv6_end_t. */
+static void
+srv6_sid_end (const cradle_sid_t *sid, cradle_srv6_end_kind_t kind, srv6_sid_args_t *a)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+
+  a->behavior = tm->end_behavior;
+  a->end.kind = kind;
+  a->end.flavors = sid->flavors;
+  a->end.has_table = sid->has_table;
+  a->end.table_id = sid->has_table ? sid->table_id : 0;
+  a->end.lb_bytes = sid->lb_bits / 8;
+  a->end.sid_bytes = sid->len / 8;
+  a->end.csid_bytes = sid->csid_bits / 8;
+  if (a->end.is_x)
+    {
+      a->end.nh = a->nh;
+      a->end.sw_if_index = a->sw_if_index;
+    }
+  else
+    /* sr_cli_localsid() has no use for it */
+    a->sw_if_index = ~0;
+  a->usid_len = 0;
+}
+
+/* A SID with REPLACE-C-SID: the block, the C-SID, and at the end of the
+   address the place in the container, which the node writes. */
+static int
+srv6_sid_csid (const cradle_sid_t *sid, l3_err_t *e)
+{
+  if (sid->lb_bits == 0 || sid->lb_bits % 8 || (sid->csid_bits != 16 && sid->csid_bits != 32) ||
+      sid->lb_bits + sid->csid_bits > 120)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "a C-SID of %u bits behind a block of %u cannot be replaced", sid->csid_bits,
+		    sid->lb_bits);
+  return 0;
+}
+
 /* The behaviour of VPP for the behaviour of the contract, with what it
    needs. */
 static int
@@ -443,6 +650,21 @@ srv6_sid_args (vlib_main_t *vm, cradle_sid_t *sid, srv6_sid_args_t *a, l3_err_t 
     {
     case CRADLE_SRV6_BH_END:
       a->behavior = SR_BEHAVIOR_END;
+      if (sid->flavors & SRV6_FLAVORS_LAST)
+	srv6_sid_end (sid, CRADLE_SRV6_END_KIND_END, a);
+      return 0;
+
+    case CRADLE_SRV6_BH_END_REP:
+      if (srv6_sid_csid (sid, e) < 0)
+	return -1;
+      srv6_sid_end (sid, CRADLE_SRV6_END_KIND_REP, a);
+      return 0;
+
+    case CRADLE_SRV6_BH_END_X_REP:
+      if (srv6_sid_csid (sid, e) < 0 || srv6_sid_adjacency (sid, 1, a, e) < 0)
+	return -1;
+      a->end.is_x = 1;
+      srv6_sid_end (sid, CRADLE_SRV6_END_KIND_REP, a);
       return 0;
 
     case CRADLE_SRV6_BH_END_X:
@@ -457,15 +679,36 @@ srv6_sid_args (vlib_main_t *vm, cradle_sid_t *sid, srv6_sid_args_t *a, l3_err_t 
       return srv6_sid_adjacency (sid, 1, a, e);
 
     case CRADLE_SRV6_BH_UN:
-      if (sid->table_id)
-	return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
-			"a micro-SID with a table of its own, which VPP does not do");
       a->behavior = SR_BEHAVIOR_END_UN;
-      return srv6_sid_usid (sid, a, e);
+      if (srv6_sid_usid (sid, a, e) < 0)
+	return -1;
+      if (sid->table_id && srv6_sid_table (vm, sid, a, e) < 0)
+	return -1;
+      if (sid->table_id || (sid->flavors & SRV6_FLAVORS_LAST))
+	srv6_sid_end (sid, CRADLE_SRV6_END_KIND_UN, a);
+      return 0;
 
     case CRADLE_SRV6_BH_END_T:
       a->behavior = SR_BEHAVIOR_T;
-      return srv6_sid_table (vm, sid, a, e);
+      if (srv6_sid_table (vm, sid, a, e) < 0)
+	return -1;
+      if (sid->flavors & SRV6_FLAVORS_LAST)
+	srv6_sid_end (sid, CRADLE_SRV6_END_KIND_END, a);
+      return 0;
+
+    case CRADLE_SRV6_BH_END_M:
+      /* table_id is the context: its table is put in when the SID is made */
+      srv6_sid_end (sid, CRADLE_SRV6_END_KIND_M, a);
+      a->end.table_id = sid->table_id;
+      return 0;
+
+    case CRADLE_SRV6_BH_END_REPLICATE:
+      if (sid->len != 128)
+	return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+			"the SID of a replication segment is an address, and not %u bits",
+			sid->len);
+      srv6_sid_end (sid, CRADLE_SRV6_END_KIND_REPLICATE, a);
+      return 0;
 
     case CRADLE_SRV6_BH_END_DT4:
       a->behavior = SR_BEHAVIOR_DT4;
@@ -516,8 +759,8 @@ static int
 srv6_sid_is_same (const cradle_sid_t *a, const cradle_sid_t *b)
 {
   return a->behavior == b->behavior && a->flavors == b->flavors && a->lb_bits == b->lb_bits &&
-	 a->arg_bits == b->arg_bits && a->table_id == b->table_id && a->oif_index == b->oif_index &&
-	 a->nexthop_id == b->nexthop_id && a->has_nh == b->has_nh &&
+	 a->arg_bits == b->arg_bits && a->csid_bits == b->csid_bits && a->table_id == b->table_id &&
+	 a->oif_index == b->oif_index && a->nexthop_id == b->nexthop_id && a->has_nh == b->has_nh &&
 	 a->sw_if_index == b->sw_if_index && ip46_address_is_equal (&a->nh, &b->nh);
 }
 
@@ -528,6 +771,7 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
   cradle_l3_main_t *lm = &cradle_l3_main;
   cradle_srv6_dt46_t *dt46 = 0;
   cradle_srv6_dt2_t *dt2 = 0;
+  cradle_srv6_end_t *end = 0;
   void *mem;
   cradle_sid_t *sid, new = {
     .len = r->add_local_sid.sid.len,
@@ -554,15 +798,25 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
 		    r->add_local_sid.behavior);
   if (new.len == 0 || new.len > 128)
     return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "a SID is not %u bits long", new.len);
-  /* VPP takes the routing header off for the last segment but one (PSP) and
-     has nothing for a packet which comes with none left */
-  if (r->add_local_sid.flavors & ~CRADLE_SRV6_FLAVOR_PSP)
+  if (r->add_local_sid.flavors & ~(CRADLE_SRV6_FLAVOR_PSP | SRV6_FLAVORS_LAST))
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%u is not a flavor",
+		    r->add_local_sid.flavors);
+  /* What is done with a packet which comes with no segment left: of the
+     endpoints which send it on by its address, and not of those with an
+     adjacency, whose packet would go to the neighbour. */
+  if ((r->add_local_sid.flavors & SRV6_FLAVORS_LAST) && behavior != CRADLE_SRV6_BH_END &&
+      behavior != CRADLE_SRV6_BH_END_T && behavior != CRADLE_SRV6_BH_UN &&
+      behavior != CRADLE_SRV6_BH_END_REP)
     return l3_fail (e, CRADLE_STATUS_UNIMPLEMENTED,
-		    "the flavors USP and USD, which VPP does not do");
+		    "the flavors USP and USD of %U, which is not done here",
+		    format_cradle_srv6_behavior, behavior);
 
   /* the argument of the other behaviours is not looked at */
   if (behavior == CRADLE_SRV6_BH_END_DT2U || behavior == CRADLE_SRV6_BH_END_DT2M)
     new.arg_bits = r->add_local_sid.arg_bits;
+  /* a C-SID is the node and the function */
+  if (behavior == CRADLE_SRV6_BH_END_REP || behavior == CRADLE_SRV6_BH_END_X_REP)
+    new.csid_bits = clib_min ((u32) r->add_local_sid.ln_bits + r->add_local_sid.fun_bits, 255);
 
   if (srv6_sid_args (vm, &new, &a, e) < 0)
     return -1;
@@ -597,7 +851,14 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
       dt2->sw_if_index = sw_if_index;
       dt2->arg_bits = new.arg_bits;
     }
-  mem = dt2 ? (void *) dt2 : (void *) dt46;
+  if (a.behavior == tm->end_behavior)
+    {
+      end = clib_mem_alloc (sizeof (*end));
+      *end = a.end;
+      if (behavior == CRADLE_SRV6_BH_END_M)
+	end->fib_index[FIB_PROTOCOL_IP6] = srv6_mirror_ctx_ref (new.table_id)->fib_index;
+    }
+  mem = dt2 ? (void *) dt2 : end ? (void *) end : (void *) dt46;
 
   /* the SIDs of VPP are in a pool which the workers read */
   vlib_worker_thread_barrier_sync (vm);
@@ -614,6 +875,8 @@ srv6_sid_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
 	clib_mem_free (mem);
       if (new.has_bd)
 	cradle_l2_sid_leave (vm, new.table_id);
+      if (behavior == CRADLE_SRV6_BH_END_M)
+	srv6_mirror_ctx_unref (new.table_id);
 
       if (rv == -1)
 	return l3_fail (e, CRADLE_STATUS_FAILED_PRECONDITION,
@@ -741,6 +1004,461 @@ cradle_srv6_del_local_sid (vlib_main_t *vm, cradle_req_t *r)
   srv6_sid_remove (sid);
   vlib_worker_thread_barrier_release (vm);
   tm->n_sid_dels++;
+}
+
+/*
+ * The contexts of End.M and their mirror routes
+ *
+ * A router which protects another has a SID, End.M, to which the packets
+ * for that other router are sent when it is gone: each is a packet to one of
+ * its SIDs, in a packet to the SID here. End.M takes the first out and has
+ * it looked up in the table of its context. What is found there is a mirror
+ * route, for the SIDs of the router which is protected: it does with the
+ * packet what that router would have, takes out the packet of the VRF and
+ * looks it up in the VRF here. A packet to anything else finds nothing
+ * there and is dropped.
+ *
+ * The table of a context is a table of VPP which no interface is in, and
+ * which the plugin makes: a context is a number of the client, and not the
+ * id of a table.
+ */
+
+typedef struct
+{
+  ip6_address_t prefix;
+  u32 ctx;
+  u8 len;
+  u8 pad[3];
+} srv6_mirror_key_t;
+
+static cradle_mirror_ctx_t *
+srv6_mirror_ctx_find (u32 id)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  uword *p = hash_get (tm->mirror_ctx_by_id, id);
+
+  return p ? pool_elt_at_index (tm->mirror_ctxs, p[0]) : 0;
+}
+
+static cradle_mirror_ctx_t *
+srv6_mirror_ctx_ref (u32 id)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_mirror_ctx_t *ctx = srv6_mirror_ctx_find (id);
+
+  if (ctx == 0)
+    {
+      pool_get_zero (tm->mirror_ctxs, ctx);
+      ctx->id = id;
+      ctx->fib_index = fib_table_create_and_lock (FIB_PROTOCOL_IP6, lm->fib_src,
+						  "cradle: the mirror routes of context %u", id);
+      hash_set (tm->mirror_ctx_by_id, id, ctx - tm->mirror_ctxs);
+    }
+
+  ctx->n_refs++;
+  return ctx;
+}
+
+/* with the workers stopped */
+static void
+srv6_mirror_ctx_unref (u32 id)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_mirror_ctx_t *ctx = srv6_mirror_ctx_find (id);
+
+  if (ctx == 0 || --ctx->n_refs)
+    return;
+
+  fib_table_unlock (ctx->fib_index, FIB_PROTOCOL_IP6, lm->fib_src);
+  hash_unset (tm->mirror_ctx_by_id, id);
+  pool_put (tm->mirror_ctxs, ctx);
+}
+
+u8 *
+format_cradle_mirror (u8 *s, va_list *args)
+{
+  cradle_mirror_t *m = va_arg (*args, cradle_mirror_t *);
+
+  return format (s, "context %u %U/%u %U table %u", m->ctx, format_ip6_address, &m->prefix, m->len,
+		 format_cradle_srv6_behavior, (u32) m->behavior, m->table_id);
+}
+
+static u8 *
+format_srv6_mirror_dpo (u8 *s, va_list *args)
+{
+  index_t index = va_arg (*args, index_t);
+  CLIB_UNUSED (u32 indent) = va_arg (*args, u32);
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+
+  if (pool_is_free_index (tm->mirrors, index))
+    return format (s, "cradle-srv6-mirror: gone");
+  return format (s, "cradle-srv6-mirror: %U", format_cradle_mirror,
+		 pool_elt_at_index (tm->mirrors, index));
+}
+
+const static dpo_vft_t srv6_mirror_dpo_vft = {
+  .dv_lock = srv6_dt46_dpo_lock,
+  .dv_unlock = srv6_dt46_dpo_unlock,
+  .dv_format = format_srv6_mirror_dpo,
+};
+
+const static char *const srv6_mirror_ip6_nodes[] = {
+  "cradle-srv6-mirror",
+  NULL,
+};
+
+const static char *const *const srv6_mirror_nodes[DPO_PROTO_NUM] = {
+  [DPO_PROTO_IP6] = srv6_mirror_ip6_nodes,
+};
+
+static void
+srv6_mirror_key (u32 ctx, const ip6_address_t *prefix, u8 len, srv6_mirror_key_t *key)
+{
+  clib_memset (key, 0, sizeof (*key));
+  key->prefix = *prefix;
+  key->ctx = ctx;
+  key->len = len;
+}
+
+static cradle_mirror_t *
+srv6_mirror_find (u32 ctx, const ip6_address_t *prefix, u8 len)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  srv6_mirror_key_t key;
+  uword *p;
+
+  srv6_mirror_key (ctx, prefix, len, &key);
+  p = hash_get_mem (tm->mirror_by_key, &key);
+  return p ? pool_elt_at_index (tm->mirrors, p[0]) : 0;
+}
+
+static void
+srv6_mirror_prefix (const cradle_mirror_t *m, fib_prefix_t *pfx)
+{
+  clib_memset (pfx, 0, sizeof (*pfx));
+  pfx->fp_proto = FIB_PROTOCOL_IP6;
+  pfx->fp_len = m->len;
+  pfx->fp_addr.ip6 = m->prefix;
+}
+
+/* with the workers stopped */
+static void
+srv6_mirror_remove (cradle_mirror_t *m)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_mirror_ctx_t *ctx = srv6_mirror_ctx_find (m->ctx);
+  srv6_mirror_key_t key;
+  fib_prefix_t pfx;
+  hash_pair_t *hp;
+
+  srv6_mirror_prefix (m, &pfx);
+  fib_table_entry_special_remove (ctx->fib_index, &pfx, lm->fib_src);
+
+  srv6_mirror_key (m->ctx, &m->prefix, m->len, &key);
+  if ((hp = hash_get_pair_mem (tm->mirror_by_key, &key)))
+    {
+      void *stored = uword_to_pointer (hp->key, void *);
+
+      hash_unset_mem (tm->mirror_by_key, &key);
+      clib_mem_free (stored);
+    }
+
+  srv6_mirror_ctx_unref (m->ctx);
+  pool_put (tm->mirrors, m);
+}
+
+static int
+srv6_mirror_add (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  u32 behavior = r->add_mirror_route.behavior;
+  u32 table_id = r->add_mirror_route.table_id;
+  u8 len = r->add_mirror_route.prefix.len;
+  dpo_id_t dpo = DPO_INVALID;
+  cradle_mirror_ctx_t *ctx;
+  srv6_mirror_key_t *key;
+  ip6_address_t prefix;
+  cradle_mirror_t *m;
+  cradle_table_t *t;
+  fib_prefix_t pfx;
+
+  clib_memcpy (&prefix, r->add_mirror_route.prefix.addr, sizeof (prefix));
+
+  if (behavior != CRADLE_SRV6_BH_END_DT4 && behavior != CRADLE_SRV6_BH_END_DT6 &&
+      behavior != CRADLE_SRV6_BH_END_DT46)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "%U is not what is done with the packet of a VRF", format_cradle_srv6_behavior,
+		    behavior);
+  if ((t = l3_table_get (vm, table_id)) == 0)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "%u is not the id of a table", table_id);
+
+  vlib_worker_thread_barrier_sync (vm);
+  if ((m = srv6_mirror_find (r->add_mirror_route.ctx, &prefix, len)))
+    {
+      /* set again: the object of the FIB stays, and says what it is told now */
+      m->behavior = behavior;
+      m->table_id = table_id;
+      clib_memcpy (m->fib_index, t->fib_index, sizeof (m->fib_index));
+      m->epoch = lm->epoch;
+      vlib_worker_thread_barrier_release (vm);
+      tm->n_mirror_adds++;
+      return 0;
+    }
+
+  ctx = srv6_mirror_ctx_ref (r->add_mirror_route.ctx);
+
+  pool_get_zero (tm->mirrors, m);
+  m->ctx = ctx->id;
+  m->prefix = prefix;
+  m->len = len;
+  m->behavior = behavior;
+  m->table_id = table_id;
+  clib_memcpy (m->fib_index, t->fib_index, sizeof (m->fib_index));
+  m->epoch = lm->epoch;
+
+  key = clib_mem_alloc (sizeof (*key));
+  srv6_mirror_key (m->ctx, &prefix, len, key);
+  hash_set_mem (tm->mirror_by_key, key, m - tm->mirrors);
+
+  srv6_mirror_prefix (m, &pfx);
+  dpo_set (&dpo, tm->mirror_dpo_type, DPO_PROTO_IP6, m - tm->mirrors);
+  fib_table_entry_special_dpo_update (ctx->fib_index, &pfx, lm->fib_src, FIB_ENTRY_FLAG_EXCLUSIVE,
+				      &dpo);
+  dpo_reset (&dpo);
+  vlib_worker_thread_barrier_release (vm);
+
+  tm->n_mirror_adds++;
+  return 0;
+}
+
+void
+cradle_srv6_add_mirror_route (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  l3_err_t e;
+
+  if (srv6_mirror_add (vm, r, &e) < 0)
+    {
+      u8 *s = format (0, "mirror route %U/%u of context %u: %s%c", format_ip6_address,
+		      r->add_mirror_route.prefix.addr, r->add_mirror_route.prefix.len,
+		      r->add_mirror_route.ctx, e.msg, 0);
+
+      tm->n_mirror_errors++;
+      cradle_req_fail (r, e.status, (char *) s);
+      vec_free (s);
+    }
+}
+
+/* One which is not there is gone already. */
+void
+cradle_srv6_del_mirror_route (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  ip6_address_t prefix;
+  cradle_mirror_t *m;
+
+  clib_memcpy (&prefix, r->del_mirror_route.prefix.addr, sizeof (prefix));
+  if ((m = srv6_mirror_find (r->del_mirror_route.ctx, &prefix, r->del_mirror_route.prefix.len)) ==
+      0)
+    return;
+
+  tm->n_mirror_dels++;
+  vlib_worker_thread_barrier_sync (vm);
+  srv6_mirror_remove (m);
+  vlib_worker_thread_barrier_release (vm);
+}
+
+/*
+ * Replication segments, see cradle_repl_seg_t
+ *
+ * The SID of a segment is set as the other SIDs are, with the behaviour
+ * End.Replicate, and the segment with a call of its own, in either order:
+ * a packet to a SID which has no segment yet is dropped.
+ */
+
+static cradle_repl_seg_t *
+srv6_repl_seg_find (const ip6_address_t *sid)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  uword *p = hash_get_mem (tm->repl_seg_by_sid, sid);
+
+  return p ? pool_elt_at_index (tm->repl_segs, p[0]) : 0;
+}
+
+static void
+srv6_repl_branches_free (cradle_repl_seg_branch_t *branches)
+{
+  cradle_repl_seg_branch_t *b;
+
+  vec_foreach (b, branches)
+    if (b->adj != ADJ_INDEX_INVALID)
+      adj_unlock (b->adj);
+  vec_free (branches);
+}
+
+u8 *
+format_cradle_repl_seg (u8 *s, va_list *args)
+{
+  cradle_repl_seg_t *seg = va_arg (*args, cradle_repl_seg_t *);
+  cradle_repl_seg_branch_t *b;
+
+  s = format (s, "%U", format_ip6_address, &seg->sid);
+  if (seg->hop_limit_threshold)
+    s = format (s, ", not with a hop limit under %u", seg->hop_limit_threshold);
+  vec_foreach (b, seg->branches)
+    {
+      s = format (s, "\n  to %U", format_ip6_address, &b->sid);
+      if (b->nexthop_id)
+	s = format (s, " nexthop %u", b->nexthop_id);
+      if (b->is_local)
+	s = format (s, ", of this router");
+    }
+  return s;
+}
+
+/* with the workers stopped */
+static void
+srv6_repl_seg_remove (cradle_repl_seg_t *seg)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  hash_pair_t *hp;
+
+  if ((hp = hash_get_pair_mem (tm->repl_seg_by_sid, &seg->sid)))
+    {
+      void *stored = uword_to_pointer (hp->key, void *);
+
+      hash_unset_mem (tm->repl_seg_by_sid, &seg->sid);
+      clib_mem_free (stored);
+    }
+
+  srv6_repl_branches_free (seg->branches);
+  pool_put (tm->repl_segs, seg);
+}
+
+/* The adjacency of a branch which names a nexthop: that of a neighbour and
+   nothing more, as a copy is a packet with segments already. It is the one
+   the nexthop has now. */
+static int
+srv6_repl_branch_adj (cradle_repl_seg_branch_t *b, l3_err_t *e)
+{
+  cradle_nexthop_t *nh = l3_nexthop_find (b->nexthop_id);
+  lcp_itf_pair_t *lip;
+
+  if (nh == 0)
+    return l3_fail (e, CRADLE_STATUS_NOT_FOUND, "nexthop %u is not set", b->nexthop_id);
+  if (!nh->has_gateway || !nh->is_ip6 || (!nh->oif_index && !nh->oif) || vec_len (nh->labels) ||
+      vec_len (nh->segs) || nh->irb_remote || nh->has_gtp)
+    return l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		    "nexthop %u is not an IPv6 neighbour at an interface and nothing more",
+		    b->nexthop_id);
+  if ((lip = l3_pair_find (nh->oif_index, (char *) nh->oif, e)) == 0)
+    return -1;
+
+  b->adj =
+    adj_nbr_add_or_lock (FIB_PROTOCOL_IP6, VNET_LINK_IP6, &nh->gateway, lip->lip_phy_sw_if_index);
+  return 0;
+}
+
+static int
+srv6_repl_seg_set (vlib_main_t *vm, cradle_req_t *r, l3_err_t *e)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_repl_seg_branch_t *branches = 0, *old;
+  cradle_repl_seg_t *seg;
+  ip6_address_t sid;
+
+  clib_memcpy (&sid, r->set_repl_seg.sid, sizeof (sid));
+
+  for (u32 i = 0; i < r->set_repl_seg.n_branches; i++)
+    {
+      const cradle_repl_branch_t *rb = r->set_repl_seg.branches + i;
+      cradle_repl_seg_branch_t b = {
+	.nexthop_id = rb->nexthop_id,
+	.adj = ADJ_INDEX_INVALID,
+	.is_local = rb->is_local,
+      };
+      int rv = 0;
+
+      clib_memcpy (&b.sid, rb->sid, sizeof (b.sid));
+
+      /* its copies would be copied again, and theirs */
+      if (ip6_address_is_equal (&b.sid, &sid))
+	rv = l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT, "a branch is the segment itself");
+      else if (b.is_local && b.nexthop_id)
+	rv = l3_fail (e, CRADLE_STATUS_INVALID_ARGUMENT,
+		      "the branch %U is of this router, and names a nexthop", format_ip6_address,
+		      &b.sid);
+      else if (b.nexthop_id)
+	rv = srv6_repl_branch_adj (&b, e);
+
+      if (rv < 0)
+	{
+	  srv6_repl_branches_free (branches);
+	  return -1;
+	}
+      vec_add1 (branches, b);
+    }
+
+  /* the workers read the segments, and find them by their SID */
+  vlib_worker_thread_barrier_sync (vm);
+  if ((seg = srv6_repl_seg_find (&sid)) == 0)
+    {
+      ip6_address_t *key = clib_mem_alloc (sizeof (*key));
+
+      pool_get_zero (tm->repl_segs, seg);
+      seg->sid = *key = sid;
+      hash_set_mem (tm->repl_seg_by_sid, key, seg - tm->repl_segs);
+    }
+
+  old = seg->branches;
+  seg->branches = branches;
+  seg->hop_limit_threshold = r->set_repl_seg.hop_limit_threshold;
+  seg->epoch = lm->epoch;
+  vlib_worker_thread_barrier_release (vm);
+
+  srv6_repl_branches_free (old);
+  tm->n_repl_seg_sets++;
+  return 0;
+}
+
+void
+cradle_srv6_set_repl_seg (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  l3_err_t e;
+
+  if (srv6_repl_seg_set (vm, r, &e) < 0)
+    {
+      u8 *s = format (0, "replication segment %U: %s%c", format_ip6_address, r->set_repl_seg.sid,
+		      e.msg, 0);
+
+      tm->n_repl_seg_errors++;
+      cradle_req_fail (r, e.status, (char *) s);
+      vec_free (s);
+    }
+}
+
+/* One which is not there is gone already. */
+void
+cradle_srv6_del_repl_seg (vlib_main_t *vm, cradle_req_t *r)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_repl_seg_t *seg;
+  ip6_address_t sid;
+
+  clib_memcpy (&sid, r->del_repl_seg.sid, sizeof (sid));
+  if ((seg = srv6_repl_seg_find (&sid)) == 0)
+    return;
+
+  tm->n_repl_seg_dels++;
+  vlib_worker_thread_barrier_sync (vm);
+  srv6_repl_seg_remove (seg);
+  vlib_worker_thread_barrier_release (vm);
 }
 
 /*
@@ -1073,6 +1791,14 @@ cradle_srv6_add_stats (cradle_req_t *r)
     { "srv6_nexthop_adds", tm->n_policy_adds },
     { "srv6_nexthop_dels", tm->n_policy_dels },
     { "srv6_nexthop_errors", tm->n_policy_errors },
+    { "repl_segs", pool_elts (tm->repl_segs) },
+    { "repl_seg_sets", tm->n_repl_seg_sets },
+    { "repl_seg_dels", tm->n_repl_seg_dels },
+    { "repl_seg_errors", tm->n_repl_seg_errors },
+    { "mirror_routes", pool_elts (tm->mirrors) },
+    { "mirror_route_adds", tm->n_mirror_adds },
+    { "mirror_route_dels", tm->n_mirror_dels },
+    { "mirror_route_errors", tm->n_mirror_errors },
   };
 
   for (int i = 0; i < ARRAY_LEN (stats); i++)
@@ -1090,7 +1816,9 @@ void
 cradle_srv6_flush (vlib_main_t *vm)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_repl_seg_t *seg;
   u32 *indices = 0, *i;
+  cradle_mirror_t *m;
   cradle_sid_t *sid;
 
   pool_foreach (sid, tm->sids)
@@ -1099,8 +1827,22 @@ cradle_srv6_flush (vlib_main_t *vm)
   vec_foreach (i, indices)
     srv6_sid_remove (pool_elt_at_index (tm->sids, *i));
 
+  vec_reset_length (indices);
+  pool_foreach (m, tm->mirrors)
+    vec_add1 (indices, m - tm->mirrors);
+  vec_foreach (i, indices)
+    srv6_mirror_remove (pool_elt_at_index (tm->mirrors, *i));
+
+  vec_reset_length (indices);
+  pool_foreach (seg, tm->repl_segs)
+    vec_add1 (indices, seg - tm->repl_segs);
+  vec_foreach (i, indices)
+    srv6_repl_seg_remove (pool_elt_at_index (tm->repl_segs, *i));
+
   vec_free (indices);
   pool_free (tm->sids);
+  pool_free (tm->mirrors);
+  pool_free (tm->repl_segs);
 
   /* the next client has a source of its own, or none */
   tm->has_encap_source = 0;
@@ -1111,7 +1853,9 @@ u32
 cradle_srv6_sweep (vlib_main_t *vm, u16 epoch)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_repl_seg_t *seg;
   u32 *stale = 0, *i, n;
+  cradle_mirror_t *m;
   cradle_sid_t *sid;
 
   /* the SID of a cross-connect goes with it, see cradle_xc_sweep() */
@@ -1121,8 +1865,24 @@ cradle_srv6_sweep (vlib_main_t *vm, u16 epoch)
 
   vec_foreach (i, stale)
     srv6_sid_remove (pool_elt_at_index (tm->sids, *i));
-
   n = vec_len (stale);
+
+  vec_reset_length (stale);
+  pool_foreach (m, tm->mirrors)
+    if (m->epoch != epoch)
+      vec_add1 (stale, m - tm->mirrors);
+  vec_foreach (i, stale)
+    srv6_mirror_remove (pool_elt_at_index (tm->mirrors, *i));
+  n += vec_len (stale);
+
+  vec_reset_length (stale);
+  pool_foreach (seg, tm->repl_segs)
+    if (seg->epoch != epoch)
+      vec_add1 (stale, seg - tm->repl_segs);
+  vec_foreach (i, stale)
+    srv6_repl_seg_remove (pool_elt_at_index (tm->repl_segs, *i));
+  n += vec_len (stale);
+
   vec_free (stale);
   return n;
 }
@@ -1131,20 +1891,30 @@ void
 cradle_srv6_epoch_restart (void)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_repl_seg_t *seg;
+  cradle_mirror_t *m;
   cradle_sid_t *sid;
 
   pool_foreach (sid, tm->sids)
     sid->epoch = 0;
+  pool_foreach (m, tm->mirrors)
+    m->epoch = 0;
+  pool_foreach (seg, tm->repl_segs)
+    seg->epoch = 0;
 }
 
 int
 cradle_srv6_table_is_used (u32 table_id)
 {
   cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_mirror_t *m;
   cradle_sid_t *sid;
 
   pool_foreach (sid, tm->sids)
     if (sid->has_table && sid->table_id == table_id)
+      return 1;
+  pool_foreach (m, tm->mirrors)
+    if (m->table_id == table_id)
       return 1;
 
   return 0;
@@ -1182,6 +1952,9 @@ cradle_srv6_init (vlib_main_t *vm)
     tm->bsid_prefix = srv6_bsid_prefix_default;
   tm->steer_fib_index[FIB_PROTOCOL_IP4] = tm->steer_fib_index[FIB_PROTOCOL_IP6] = ~0;
   tm->sid_by_key = hash_create_mem (0, sizeof (srv6_sid_key_t), sizeof (uword));
+  tm->repl_seg_by_sid = hash_create_mem (0, sizeof (ip6_address_t), sizeof (uword));
+  tm->mirror_by_key = hash_create_mem (0, sizeof (srv6_mirror_key_t), sizeof (uword));
+  tm->mirror_dpo_type = dpo_register_new_type (&srv6_mirror_dpo_vft, srv6_mirror_nodes);
 
   tm->dt46_dpo_type = dpo_register_new_type (&srv6_dt46_dpo_vft, srv6_dt46_nodes);
 
@@ -1205,6 +1978,18 @@ cradle_srv6_init (vlib_main_t *vm)
     return clib_error_return (0, "the SRv6 of VPP did not take the End.DT2 behaviour");
 
   tm->dt2_behavior = rv;
+
+  tm->end_dpo_type = dpo_register_new_type (&srv6_end_dpo_vft, srv6_end_nodes);
+  rv = sr_localsid_register_function (
+    vm, (u8 *) "cradle End", (u8 *) "cradle.end",
+    (u8 *) "Endpoint with what VPP's own does not do: USP and USD, a table, REPLACE-C-SID, End.M "
+	   "and End.Replicate",
+    (u8 *) "", 128, &tm->end_dpo_type, format_srv6_end, unformat_srv6_end, srv6_end_creation,
+    srv6_end_removal);
+  if (rv < 0)
+    return clib_error_return (0, "the SRv6 of VPP did not take the End behaviour");
+
+  tm->end_behavior = rv;
   return 0;
 }
 

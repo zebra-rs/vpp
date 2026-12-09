@@ -331,8 +331,44 @@ private:
   void GiveBack ();
 
   Server *server_;
-  uint32_t next_ = 0; /* the event of the part which is written next */
+  bool has_begun_ = false; /* the headers are sent */
+  uint32_t next_ = 0;	   /* the event of the part which is written next */
   cradle::v1::FdbEvent event_;
+};
+
+/* WatchBfd, which is written and ends as WatchFdb. */
+class WatchBfdCall final : public grpc::ServerWriteReactor<cradle::v1::BfdEvent>, public Pending
+{
+public:
+  WatchBfdCall (Server *server, grpc::CallbackServerContext *ctx)
+      : Pending (ctx, CRADLE_OP_WATCH_BFD), server_ (server)
+  {
+  }
+
+  void Answered () override;
+
+  void
+  Refused () override
+  {
+    Finish (Unavailable ());
+  }
+
+  void OnWriteDone (bool ok) override;
+  void OnDone () override;
+  void
+  OnCancel () override
+  {
+    cradle_req_cancel (&req);
+  }
+
+private:
+  void WriteNext ();
+  void GiveBack ();
+
+  Server *server_;
+  bool has_begun_ = false; /* the headers are sent */
+  uint32_t next_ = 0;	   /* the event of the part which is written next */
+  cradle::v1::BfdEvent event_;
 };
 
 /* The RPCs which are not overridden here answer UNIMPLEMENTED, that is what
@@ -389,6 +425,18 @@ public:
   Unary *SetEtreeRootOnly (Ctx *, const cradle::v1::EtreeRootOnly *, Empty *) override;
   grpc::ServerWriteReactor<cradle::v1::FdbEvent> *
   WatchFdb (Ctx *, const cradle::v1::WatchFdbRequest *) override;
+  Unary *SetReplSeg (Ctx *, const cradle::v1::ReplSeg *, Empty *) override;
+  Unary *DelReplSeg (Ctx *, const cradle::v1::ReplSegDel *, Empty *) override;
+  Unary *AddMirrorRoute (Ctx *, const cradle::v1::MirrorRoute *, Empty *) override;
+  Unary *DelMirrorRoute (Ctx *, const cradle::v1::MirrorRouteDel *, Empty *) override;
+  Unary *AddGtpPdr (Ctx *, const cradle::v1::GtpPdr *, Empty *) override;
+  Unary *DelGtpPdr (Ctx *, const cradle::v1::GtpPdrDel *, Empty *) override;
+  Unary *ArmBfdEcho (Ctx *, const cradle::v1::BfdEcho *, Empty *) override;
+  Unary *DisarmBfdEcho (Ctx *, const cradle::v1::BfdKey *, Empty *) override;
+  Unary *ArmBfdDetect (Ctx *, const cradle::v1::BfdDetect *, Empty *) override;
+  Unary *DisarmBfdDetect (Ctx *, const cradle::v1::BfdKey *, Empty *) override;
+  grpc::ServerWriteReactor<cradle::v1::BfdEvent> *
+  WatchBfd (Ctx *, const cradle::v1::WatchBfdRequest *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
 							 const cradle::v1::DumpRequest *) override;
   Unary *GetCapabilities (Ctx *, const cradle::v1::CapabilitiesRequest *,
@@ -859,10 +907,22 @@ Service::SetNexthop (Ctx *ctx, const cradle::v1::Nexthop *request, Empty *)
   nh.srv6_mode = request->encap_mode ();
 
   if (!request->gtp_dst ().empty ())
-    nh.encap |= CRADLE_NH_ENCAP_GTP;
+    {
+      if (nh.n_labels || nh.n_segs)
+	return Reject (ctx, id + ": a GTP-U tunnel, and labels or segments");
+      if (!ParseAnyAddr (request->gtp_dst (), &nh.gtp_dst))
+	return Reject (ctx, id + ": gtp_dst '" + request->gtp_dst () + "' is not an address");
+      if (!ParseAddr (request->gtp_src (), nh.gtp_dst.is_ip6, &nh.gtp_src))
+	return Reject (ctx, id + ": gtp_src '" + request->gtp_src () + "' is not an IPv" +
+			      (nh.gtp_dst.is_ip6 ? "6" : "4") + " address, as gtp_dst is");
+      if (nh.has_gateway && nh.is_ip6 != nh.gtp_dst.is_ip6)
+	return Reject (ctx, id + ": the gateway of a GTP-U tunnel is not of the family of gtp_dst");
+      nh.gtp_teid = request->gtp_teid ();
+      nh.has_gtp = 1;
+    }
   if (!request->vxlan_vtep ().empty ())
     {
-      if (nh.n_labels || nh.n_segs || nh.encap)
+      if (nh.n_labels || nh.n_segs || nh.has_gtp)
 	return Reject (ctx, id + ": a VXLAN tunnel, and labels, segments or another tunnel");
       if (!ParseAnyAddr (request->vxlan_vtep (), &nh.vxlan_vtep))
 	return Reject (ctx, id + ": '" + request->vxlan_vtep () + "' is not the address of a VTEP");
@@ -1550,6 +1610,15 @@ WatchFdbCall::Answered ()
       return;
     }
 
+  /* The headers go at once, as a server of tonic sends them: a client
+     takes the call for begun when they come, and zebra-rs's BFD takes the
+     engine for there only then. Before an event they would not go. */
+  if (!has_begun_)
+    {
+      has_begun_ = true;
+      StartSendInitialMetadata ();
+    }
+
   next_ = 0;
   server_->WriterBegin ();
   WriteNext ();
@@ -1616,6 +1685,290 @@ WatchFdbCall::OnDone ()
   cradle_req_free_reply (&req);
   delete this;
   server->Done ();
+}
+
+grpc::ServerWriteReactor<cradle::v1::BfdEvent> *
+Service::WatchBfd (Ctx *ctx, const cradle::v1::WatchBfdRequest *)
+{
+  WatchBfdCall *c = new WatchBfdCall (server_, ctx);
+
+  server_->Submit (c);
+  return c;
+}
+
+/* Nothing of the call may be touched after Finish(): OnDone() deletes it, on
+   another thread. */
+void
+WatchBfdCall::Answered ()
+{
+  if (req.status != CRADLE_STATUS_OK)
+    {
+      Finish (grpc::Status (static_cast<grpc::StatusCode> (req.status), req.error));
+      return;
+    }
+
+  /* The headers go at once, as a server of tonic sends them: a client
+     takes the call for begun when they come, and zebra-rs's BFD takes the
+     engine for there only then. Before an event they would not go. */
+  if (!has_begun_)
+    {
+      has_begun_ = true;
+      StartSendInitialMetadata ();
+    }
+
+  next_ = 0;
+  server_->WriterBegin ();
+  WriteNext ();
+}
+
+/* The request goes back to the main thread: for the next events, or, with
+   the flag set, to be ended there. */
+void
+WatchBfdCall::GiveBack ()
+{
+  cradle_req_free_reply (&req);
+  if (!server_->WriterResubmit (this))
+    Finish (Unavailable ());
+}
+
+void
+WatchBfdCall::WriteNext ()
+{
+  if (next_ < req.watch_bfd.n_events)
+    {
+      const cradle_bfd_event_t &e = req.watch_bfd.events[next_++];
+
+      try
+	{
+	  event_.Clear ();
+	  event_.set_discr (e.discr);
+	  event_.set_kind (e.kind);
+	}
+      catch (...)
+	{
+	  cradle_req_cancel (&req);
+	  GiveBack ();
+	  return;
+	}
+
+      StartWrite (&event_);
+      return;
+    }
+
+  GiveBack ();
+}
+
+void
+WatchBfdCall::OnWriteDone (bool ok)
+{
+  /* the client is gone */
+  if (!ok)
+    {
+      cradle_req_cancel (&req);
+      GiveBack ();
+      return;
+    }
+
+  WriteNext ();
+}
+
+void
+WatchBfdCall::OnDone ()
+{
+  Server *server = server_;
+
+  cradle_req_free_reply (&req);
+  delete this;
+  server->Done ();
+}
+
+grpc::ServerUnaryReactor *
+Service::SetReplSeg (Ctx *ctx, const cradle::v1::ReplSeg *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_SET_REPL_SEG));
+  auto &seg = c->req.set_repl_seg;
+  std::string id = "replication segment " + request->sid ();
+  cradle_ip_t ip;
+
+  if (!ParseAddr (request->sid (), true, &ip))
+    return Reject (ctx, id + ": the SID is not an IPv6 address");
+  memcpy (seg.sid, ip.addr, sizeof (seg.sid));
+
+  if (request->hop_limit_threshold () > 255)
+    return Reject (ctx, id + ": " + std::to_string (request->hop_limit_threshold ()) +
+			  " is not a hop limit");
+  seg.hop_limit_threshold = request->hop_limit_threshold ();
+
+  if (request->branches_size () > CRADLE_MAX_REPL_BRANCHES)
+    return Reject (ctx, id + ": " + std::to_string (request->branches_size ()) + " branches, " +
+			  std::to_string (CRADLE_MAX_REPL_BRANCHES) + " at most");
+  for (const auto &branch : request->branches ())
+    {
+      cradle_repl_branch_t &b = seg.branches[seg.n_branches++];
+
+      if (!ParseAddr (branch.sid (), true, &ip))
+	return Reject (ctx, id + ": the SID of a branch, '" + branch.sid () +
+			      "', is not an IPv6 address");
+      memcpy (b.sid, ip.addr, sizeof (b.sid));
+      b.nexthop_id = branch.nexthop_id ();
+      b.is_local = branch.local ();
+    }
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelReplSeg (Ctx *ctx, const cradle::v1::ReplSegDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_REPL_SEG));
+  cradle_ip_t ip;
+
+  if (!ParseAddr (request->sid (), true, &ip))
+    return Reject (ctx,
+		   "replication segment " + request->sid () + ": the SID is not an IPv6 address");
+  memcpy (c->req.del_repl_seg.sid, ip.addr, sizeof (c->req.del_repl_seg.sid));
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+static std::string
+BadMirrorPrefix (const std::string &prefix, uint32_t len)
+{
+  return "mirror route '" + prefix + "' with a length of " + std::to_string (len) +
+	 " is not an IPv6 prefix";
+}
+
+grpc::ServerUnaryReactor *
+Service::AddMirrorRoute (Ctx *ctx, const cradle::v1::MirrorRoute *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_MIRROR_ROUTE));
+  auto &m = c->req.add_mirror_route;
+
+  /* a length of 0 is one, here: the whole of what the context protects */
+  if (request->prefix_len () > 128 ||
+      !ParsePrefix (request->prefix () + "/" + std::to_string (request->prefix_len ()), true,
+		    &m.prefix))
+    return Reject (ctx, BadMirrorPrefix (request->prefix (), request->prefix_len ()));
+
+  m.ctx = request->ctx ();
+  m.behavior = request->behavior ();
+  m.table_id = request->vrf_table_id ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelMirrorRoute (Ctx *ctx, const cradle::v1::MirrorRouteDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_MIRROR_ROUTE));
+  auto &m = c->req.del_mirror_route;
+
+  if (request->prefix_len () > 128 ||
+      !ParsePrefix (request->prefix () + "/" + std::to_string (request->prefix_len ()), true,
+		    &m.prefix))
+    return Reject (ctx, BadMirrorPrefix (request->prefix (), request->prefix_len ()));
+
+  m.ctx = request->ctx ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::AddGtpPdr (Ctx *ctx, const cradle::v1::GtpPdr *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ADD_GTP_PDR));
+  auto &pdr = c->req.add_gtp_pdr;
+
+  if (!ParseAnyAddr (request->dst (), &pdr.dst))
+    return Reject (ctx, "GTP-U tunnel to '" + request->dst () + "': not an address");
+
+  pdr.teid = request->teid ();
+  pdr.table_id = request->vrf ();
+  pdr.match_table_id = request->match_vrf ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DelGtpPdr (Ctx *ctx, const cradle::v1::GtpPdrDel *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DEL_GTP_PDR));
+  auto &pdr = c->req.del_gtp_pdr;
+
+  if (!ParseAnyAddr (request->dst (), &pdr.dst))
+    return Reject (ctx, "GTP-U tunnel to '" + request->dst () + "': not an address");
+
+  pdr.teid = request->teid ();
+  pdr.match_table_id = request->match_vrf ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::ArmBfdEcho (Ctx *ctx, const cradle::v1::BfdEcho *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ARM_BFD_ECHO));
+  auto &echo = c->req.arm_bfd_echo;
+  std::string id = "BFD session " + std::to_string (request->discr ());
+
+  if (!ParseAnyAddr (request->local (), &echo.local))
+    return Reject (ctx, id + ": local '" + request->local () + "' is not an address");
+  if (!ParseAddr (request->peer (), echo.local.is_ip6, &echo.peer))
+    return Reject (ctx, id + ": peer '" + request->peer () + "' is not an IPv" +
+			  (echo.local.is_ip6 ? "6" : "4") + " address, as local is");
+  if (request->oif ().empty () || !CopyName (request->oif (), echo.oif))
+    return Reject (ctx, id + ": oif '" + request->oif () + "' is not the name of an interface");
+
+  if (request->discr () == 0 || request->tx_us () == 0 || request->detect_mult () == 0)
+    return Reject (ctx, id + ": a discriminator, an interval and a multiplier are needed, " +
+			  "none is 0");
+
+  echo.discr = request->discr ();
+  echo.tx_us = request->tx_us ();
+  echo.detect_mult = request->detect_mult ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DisarmBfdEcho (Ctx *ctx, const cradle::v1::BfdKey *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DISARM_BFD_ECHO));
+
+  c->req.disarm_bfd.discr = request->discr ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::ArmBfdDetect (Ctx *ctx, const cradle::v1::BfdDetect *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_ARM_BFD_DETECT));
+
+  c->req.arm_bfd_detect.discr = request->discr ();
+  c->req.arm_bfd_detect.detect_us = request->detect_us ();
+
+  server_->Submit (c.get ());
+  return c.release ();
+}
+
+grpc::ServerUnaryReactor *
+Service::DisarmBfdDetect (Ctx *ctx, const cradle::v1::BfdKey *request, Empty *)
+{
+  std::unique_ptr<Call> c (new Call (server_, ctx, CRADLE_OP_DISARM_BFD_DETECT));
+
+  c->req.disarm_bfd.discr = request->discr ();
+
+  server_->Submit (c.get ());
+  return c.release ();
 }
 
 grpc::ServerWriteReactor<cradle::v1::DumpEntry> *

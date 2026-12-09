@@ -2242,6 +2242,10 @@ cradle_l2_watch_fdb (vlib_main_t *vm, cradle_req_t *r)
       r->watch_fdb.tail_seq = lm->event_seq;
       lm->n_watchers++;
       lm->n_watches++;
+
+      /* answered at once, as WatchBfd: the client gets the headers now */
+      l2_watch_fill (r);
+      return 1;
     }
 
   return l2_watch_fill (r);

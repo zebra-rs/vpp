@@ -32,9 +32,17 @@ typedef struct
   /* symmetric IRB: the router at another VTEP which the packets go to in a
      VXLAN tunnel, its index plus one. See irb.c. */
   u32 irb_remote;
-  u8 encap;	 /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
+  /* GTP-U: the tunnel the packets go in, its index plus one. See gtp.c. */
+  u32 gtp;
+  u8 has_gtp;	 /* it was told a GTP-U tunnel, which it has if gtp is set */
   u8 srv6_mode;	 /* CRADLE_SRV6_MODE_* */
   u8 has_policy; /* the SR policy of the segments is there */
+  /* Fast reroute, see "A nexthop and its backup" in l3.c: the families of
+     routes, a bit for each fib_protocol_t, which the nexthop has an entry
+     with its backup for, and of a backup the ids of the nexthops which have
+     it in theirs. */
+  u8 has_pair;
+  u32 *protects;
 } cradle_nexthop_t;
 
 typedef struct
@@ -139,6 +147,12 @@ typedef struct
      interface linux-cp has a pair for takes labelled packets. */
   u32 mpls_fib_index;
 
+  /* The tables of the nexthops which have a backup, one for the routes of
+     each family, ~0 until the first of them. */
+  u32 pair_fib_index[FIB_PROTOCOL_IP_MAX];
+  u32 n_pairs;			/* nexthops which have an entry there */
+  fib_route_path_t *pair_paths; /* of the entry which is being made */
+
   /* pages of CRADLE_ROUTE_PAGE_SIZE states, by the index of the FIB entry */
   cradle_route_state_t **route_pages;
   u64 n_routes[FIB_PROTOCOL_IP_MAX];
@@ -162,6 +176,7 @@ typedef struct
   u64 n_route_dels_absent; /* the route was not there */
   u64 n_route_skips;	   /* prefixes which VPP handles itself */
   u64 n_route_errors;
+  u64 n_route_unprotected; /* through a nexthop whose backup could not be had */
   u64 n_neighbor_sets;
   u64 n_port_binds; /* an interface was moved to another table */
   u64 n_ilm_adds;

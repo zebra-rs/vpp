@@ -88,12 +88,16 @@ set(CRADLE_GRPC_LIBS -Wl,--as-needed ${CRADLE_GRPC_LDFLAGS})
 
 add_vpp_plugin(cradle
   SOURCES
+  bfd.c
+  bfd_node.c
   bridge.c
   cli.c
   config.c
   cradle.c
   es.c
   etree.c
+  gtp.c
+  gtp_node.c
   irb.c
   l2.c
   xc.c
@@ -107,6 +111,8 @@ add_vpp_plugin(cradle
   srv6_node.c
 
   MULTIARCH_SOURCES
+  bfd_node.c
+  gtp_node.c
   mpls_node.c
   relay_node.c
   srv6_node.c
