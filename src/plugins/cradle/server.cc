@@ -298,6 +298,8 @@ public:
   Unary *DelRoute6 (Ctx *, const cradle::v1::Route6Del *, Empty *) override;
   Unary *SetNeighbor4 (Ctx *, const cradle::v1::Neighbor4 *, Empty *) override;
   Unary *SetNeighbor6 (Ctx *, const cradle::v1::Neighbor6 *, Empty *) override;
+  Unary *AddIlm (Ctx *, const cradle::v1::Ilm *, Empty *) override;
+  Unary *DelIlm (Ctx *, const cradle::v1::IlmDel *, Empty *) override;
   grpc::ServerWriteReactor<cradle::v1::DumpEntry> *Dump (Ctx *,
 							 const cradle::v1::DumpRequest *) override;
   Unary *GetCapabilities (Ctx *, const cradle::v1::CapabilitiesRequest *,
@@ -661,8 +663,17 @@ Service::SetNexthop (Ctx *ctx, const cradle::v1::Nexthop *request, Empty *)
   if (!CopyName (request->oif (), nh.oif))
     return Reject (ctx, id + ": oif '" + request->oif () + "' is not the name of an interface");
 
-  if (request->labels_size ())
-    nh.encap |= CRADLE_NH_ENCAP_MPLS;
+  if (request->labels_size () > CRADLE_MAX_LABELS)
+    return Reject (ctx, id + ": " + std::to_string (request->labels_size ()) + " labels, " +
+			  std::to_string (CRADLE_MAX_LABELS) + " is the most");
+  for (uint32_t label : request->labels ())
+    {
+      if (label > CRADLE_LABEL_MAX)
+	return Reject (ctx, id + ": " + std::to_string (label) + " is not a label of 20 bits");
+      nh.labels[nh.n_labels++] = label;
+    }
+  nh.is_pipe = request->mpls_pipe_ttl ();
+
   if (request->segs_size ())
     nh.encap |= CRADLE_NH_ENCAP_SRV6;
   if (!request->gtp_dst ().empty ())
@@ -810,6 +821,32 @@ Service::SetNeighbor6 (Ctx *ctx, const cradle::v1::Neighbor6 *request, Empty *)
   return SetNeighbor (ctx, request, true);
 }
 
+grpc::ServerUnaryReactor *
+Service::AddIlm (Ctx *ctx, const cradle::v1::Ilm *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_ADD_ILM);
+
+  c->req.add_ilm.label = request->in_label ();
+  c->req.add_ilm.nexthop_id = request->nexthop_id ();
+  c->req.add_ilm.action = request->action ();
+  c->req.add_ilm.table_id = request->vrf_table_id ();
+  c->req.add_ilm.is_uniform = request->ttl_uniform ();
+
+  server_->Submit (c);
+  return c;
+}
+
+grpc::ServerUnaryReactor *
+Service::DelIlm (Ctx *ctx, const cradle::v1::IlmDel *request, Empty *)
+{
+  Call *c = new Call (server_, ctx, CRADLE_OP_DEL_ILM);
+
+  c->req.del_ilm.label = request->in_label ();
+
+  server_->Submit (c);
+  return c;
+}
+
 grpc::ServerWriteReactor<cradle::v1::DumpEntry> *
 Service::Dump (Ctx *ctx, const cradle::v1::DumpRequest *request)
 {
@@ -831,6 +868,24 @@ FillNexthop (const cradle_dump_entry_t &e, cradle::v1::NexthopInfo *n)
     n->set_gateway (FormatAddr (e.gateway));
   n->set_oif (e.oif);
   n->set_flags (e.nh_flags);
+  for (uint32_t i = 0; i < e.n_labels; i++)
+    n->add_labels (e.labels[i]);
+}
+
+/* MplsDumpEntry.op, by Ilm.action */
+static const char *
+MplsOpName (uint32_t action)
+{
+  switch (action)
+    {
+    case CRADLE_MPLS_OP_SWAP:
+      return "swap";
+    case CRADLE_MPLS_OP_POP_L3:
+      return "pop_l3";
+    case CRADLE_MPLS_OP_POP:
+      return "pop";
+    }
+  return "unknown";
 }
 
 static void
@@ -851,6 +906,19 @@ FillDumpEntry (const cradle_dump_entry_t &e, cradle::v1::DumpEntry *entry)
       return;
     }
 
+  if (e.is_ilm)
+    {
+      cradle::v1::MplsDumpEntry *m = entry->mutable_mpls ();
+
+      m->set_label (e.label);
+      m->set_op (MplsOpName (e.action));
+      m->set_nexthop_id (e.id);
+      m->set_vrf (e.table_id);
+      if (e.has_nexthop)
+	FillNexthop (e, m->mutable_nh ());
+      return;
+    }
+
   cradle::v1::NexthopDumpEntry *n = entry->mutable_nexthop ();
 
   n->set_id (e.id);
@@ -859,6 +927,8 @@ FillDumpEntry (const cradle_dump_entry_t &e, cradle::v1::DumpEntry *entry)
   n->set_oif (e.oif);
   n->set_flags (e.nh_flags);
   n->set_backup_id (e.backup_id);
+  for (uint32_t i = 0; i < e.n_labels; i++)
+    n->add_labels (e.labels[i]);
   for (uint32_t i = 0; i < e.n_members; i++)
     n->add_group (e.members[i]);
 }

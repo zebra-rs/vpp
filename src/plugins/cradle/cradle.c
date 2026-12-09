@@ -91,6 +91,10 @@ format_cradle_op (u8 *s, va_list *args)
       return format (s, "ResyncBegin");
     case CRADLE_OP_RESYNC_END:
       return format (s, "ResyncEnd");
+    case CRADLE_OP_ADD_ILM:
+      return format (s, "AddIlm");
+    case CRADLE_OP_DEL_ILM:
+      return format (s, "DelIlm");
     }
   return format (s, "unknown (%u)", op);
 }
@@ -199,6 +203,12 @@ cradle_execute (vlib_main_t *vm, cradle_req_t *r, f64 deadline)
       break;
     case CRADLE_OP_SET_NEIGHBOR:
       cradle_l3_set_neighbor (vm, r);
+      break;
+    case CRADLE_OP_ADD_ILM:
+      cradle_l3_add_ilm (vm, r);
+      break;
+    case CRADLE_OP_DEL_ILM:
+      cradle_l3_del_ilm (vm, r);
       break;
     case CRADLE_OP_GET_FIB_SUMMARY:
       cradle_l3_get_fib_summary (vm, r);

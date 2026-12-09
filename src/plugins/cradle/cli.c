@@ -92,6 +92,11 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 		   "%lu failed",
 		   lm->n_route_adds, lm->n_route_dels, lm->n_route_dels_absent, lm->n_route_skips,
 		   lm->n_route_errors);
+  vlib_cli_output (vm, "labels:        %u, %lu set, %lu deleted, %lu not there, %lu failed",
+		   pool_elts (lm->ilms), lm->n_ilm_adds, lm->n_ilm_dels, lm->n_ilm_dels_absent,
+		   lm->n_ilm_errors);
+  if (lm->mpls_fib_index != ~0)
+    vlib_cli_output (vm, "               MPLS enabled on %lu interfaces", lm->n_mpls_interfaces);
   vlib_cli_output (vm, "nexthops:      %u, %u groups", pool_elts (lm->nexthops),
 		   pool_elts (lm->groups));
   vlib_cli_output (vm, "ports:         %u, %u tables, %lu moves of an interface",

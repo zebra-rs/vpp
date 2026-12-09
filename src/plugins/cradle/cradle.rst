@@ -10,8 +10,9 @@ programs VPP without a daemon in between. The service is defined by
 
 What the plugin executes is the routed part of the contract: ports as
 routed interfaces in a VRF, nexthops and their groups, IPv4 and IPv6 routes,
-neighbours, and the dump of what it was given. A call for anything else,
-MPLS, SRv6, bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
+MPLS labels, those a nexthop puts on a packet and those a packet comes
+with, neighbours, and the dump of what it was given. A call for anything
+else, SRv6, bridging, EVPN and the rest, answers ``UNIMPLEMENTED``.
 
 The design is in ``docs/design/vpp-zebra-rs-plan.md`` of zebra-rs.
 
@@ -116,9 +117,11 @@ What the calls do
      - Kept by its id until a route uses it. With a gateway and an
        interface it is a path to that neighbour; with a gateway alone a
        path which the FIB resolves in the table of the route; with an
-       interface alone the prefix is on that link. A nexthop with labels,
-       segments or a tunnel is kept as well, and a route which uses it
-       answers ``UNIMPLEMENTED``. ``backup_id`` is kept and not used.
+       interface alone the prefix is on that link. ``labels`` are put on
+       the packets of a route which uses it, the first one outermost, see
+       `Labels`_. A nexthop with segments or a tunnel is kept as well, and
+       a route which uses it answers ``UNIMPLEMENTED``. ``backup_id`` is
+       kept and not used.
    * - ``SetNexthopGroup``
      - Kept by its id. The paths of its members are the paths of a route
        which uses it; a member which is there twice is one path of twice
@@ -135,6 +138,14 @@ What the calls do
        are added.
    * - ``DelRoute4``, ``DelRoute6``
      - The route is removed. One which is not there is not an error.
+   * - ``AddIlm``
+     - What is done with a packet which comes with the label ``in_label``:
+       swapped, popped and sent on, or popped and looked up, by the action
+       and by what the nexthop ``nexthop_id`` has, see `Labels`_. A label
+       which is there is changed. ``UNIMPLEMENTED`` for a label which pops
+       into a bridge domain.
+   * - ``DelIlm``
+     - The label is removed. One which is not there is not an error.
    * - ``SetNeighbor4``, ``SetNeighbor6``
      - A neighbour of the interface, as linux-nl would have learnt it.
    * - ``SetPort``
@@ -144,11 +155,11 @@ What the calls do
      - The interface goes back to the default table. A port which was not
        set is not an error.
    * - ``Dump``
-     - The routes of a family, with the nexthop of each if ``resolve`` is
-       set, or the nexthops and groups. Routes are read back from the FIB
-       in parts between which the main loop runs, so the dump is not a
-       snapshot. A dump of anything else, such as the label table,
-       answers ``UNIMPLEMENTED``.
+     - The routes of a family or the labels, with the nexthop of each if
+       ``resolve`` is set, or the nexthops and groups. Routes are read
+       back from the FIB in parts between which the main loop runs, so the
+       dump is not a snapshot. A dump of anything else answers
+       ``UNIMPLEMENTED``.
    * - ``GetFibSummary``
      - The number of IPv4 routes of the plugin.
    * - ``GetStats``
@@ -179,10 +190,11 @@ answered ``OK`` and not added. VPP forwards those by itself, and linux-nl
 leaves them out too.
 
 A nexthop is kept until its client goes, or until a resync ends in which it
-was not set again and no route uses it: the client never deletes one, and
-sets the id again for a route to come. A group is forgotten with the last
-route which uses it. Setting an id again changes what later routes get and
-leaves the routes which were added with it as they are.
+was not set again and no route and no label uses it: the client never
+deletes one, and sets the id again for a route to come. A group is
+forgotten with the last route which uses it. Setting an id again changes
+what later routes and labels get and leaves those which were added with it
+as they are.
 
 The plugin keeps no copy of the routes. It adds them to the FIB of VPP and
 remembers the id each was added with, by the index of the FIB entry.
@@ -205,6 +217,76 @@ Linux removes the global IPv6 addresses of an interface when it is put in a
 VRF. Whoever configured them puts them back, as zebra-rs does, and linux-nl
 mirrors them once more, into the table the interface is in by then.
 
+Labels
+------
+
+A nexthop with ``labels`` makes a path of the FIB with that label stack,
+for a route of either family and for a label which is swapped. With
+``mpls_pipe_ttl`` the labels get a TTL of 255 and the packet keeps its own
+through the path (pipe); without it they get the TTL of the packet
+(uniform). A nexthop has at most 12 labels.
+
+``AddIlm`` names a label, a nexthop and an action. VPP keeps two entries
+for a label, one for when it is the last of the stack and one for when
+others follow, and what the plugin makes of a label is read from the
+action and from the nexthop:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Action and nexthop
+     - In VPP
+   * - swap, a nexthop with labels
+     - The labels of the nexthop take the place of the label. Both
+       entries.
+   * - swap, a gateway or an interface and no labels
+     - The label is popped and the packet goes to the nexthop, as the
+       last router but one of a path does. Both entries.
+   * - swap, a nexthop with nothing
+     - The label is this router's own. It is popped, and what is under it
+       is looked up: a label in the MPLS table, a packet in the default
+       table. Both entries.
+   * - pop into a table (``MPLS_OP_POP_L3``)
+     - The label of a VRF. It is popped and the packet is looked up in the
+       table ``vrf_table_id``. With ``ttl_uniform`` the packet gets the
+       TTL of the label. The entry for the last label only.
+   * - pop into a bridge domain (``MPLS_OP_POP_L2``)
+     - ``UNIMPLEMENTED``.
+
+The contract has one label for a table and both families: the label of a
+VRF of an L3VPN serves its IPv4 and its IPv6 routes. An entry of the MPLS
+FIB of VPP for the last label says which family is under it. So the entry
+of a label which is looked up leads to an object of the plugin,
+``cradle-mpls-pop-ip``, whose node reads the first four bits of the packet
+and hands it to what VPP has for that family, the disposition, which checks
+the header and sets the TTL, and the lookup in the table. ``show mpls fib``
+shows both under the label, and a trace the node.
+
+VPP takes labelled packets on the interfaces MPLS is enabled on, and has no
+MPLS table until one is made. The contract names no interfaces for that:
+zebra-rs enables MPLS on every interface of Linux. So with the first label,
+of a nexthop or of ``AddIlm``, the plugin makes MPLS table 0 and enables
+MPLS on every interface linux-cp has a pair for, and on each pair that
+comes later. linux-cp then does the same for the tap, and lets through the
+labelled packets Linux sends on it, such as those of a BGP session to a
+neighbour which is reached through a label. Neither is undone when the
+labels go. ``show cradle`` says on how many interfaces it was done.
+
+What the contract leaves open, and what the plugin does then:
+
+* A label which is popped and sent on has no TTL model. It is popped as in
+  the pipe model: the TTL of what is under it is left alone. The other way
+  could raise the TTL of a packet whose labels were put on with 255.
+* Nothing says what is under the last label of a path that is popped and
+  sent on. It is taken to be of the family of the gateway of the nexthop,
+  IPv4 if there is none.
+* A label names one nexthop, not a group.
+
+Two members of a group which have the same gateway and interface and
+different labels are one path to the FIB of VPP, which tells paths apart by
+gateway and interface. The first one is the path.
+
 Clients
 -------
 
@@ -222,8 +304,10 @@ client, by the first call with which it changes anything:
   Everything stays and forwards. The client sends what it wants VPP to
   hold, in any order and for as long as it takes to learn it, and then
   ``ResyncEnd``, at which the plugin removes what was not sent: routes,
-  nexthops and groups which no route uses, the bindings of ports, and the
-  tables nothing is left in. A route which is sent again by another
+  labels, nexthops and groups which nothing uses, the bindings of ports,
+  and the tables nothing is left in. A label which is sent again is changed
+  where it is, and forwards meanwhile, unless it becomes of another kind
+  in the table above. A route which is sent again by another
   nexthop id is replaced as any route is. One which is not sent keeps the
   paths it was added with, whatever its nexthop id means by now. A control
   plane restarts this way without an interruption: pings through VPP lost
@@ -231,7 +315,8 @@ client, by the first call with which it changes anything:
 
 any other call
   Everything is removed before the call is executed: the routes, the
-  nexthops and groups, the bindings of the ports, and the tables. That is
+  labels, the nexthops and groups, the bindings of the ports, and the
+  tables. That is
   what a client gets which does not know of resyncs, and one which wants
   to start from nothing.
 
@@ -335,6 +420,8 @@ Showing the state
    linux-cp:      found, with linux-nl
    routes:        2 ip4, 2 ip6, source cradle
                   5 added, 0 deleted, 0 not there, 0 left to VPP, 0 failed
+   labels:        4, 5 set, 0 deleted, 0 not there, 0 failed
+                  MPLS enabled on 3 interfaces
    nexthops:      2, 0 groups
    ports:         0, 1 tables, 0 moves of an interface
    neighbours:    6 set
@@ -344,6 +431,7 @@ Showing the state
    vpp# show cradle nexthops
    nexthop 1: via 10.0.12.2 ifindex 7, 2 routes
    nexthop 2: via fe80::fe:eff:fede:23f2 ifindex 7, 2 routes
+   nexthop 3: via 10.0.12.2 ifindex 7 labels 16003 24000 pipe, 1 routes
 
    vpp# show cradle ports
    port e1: tap1, table 1
@@ -353,10 +441,13 @@ Showing the state
 A call is ``failed`` when the main thread refused it, ``invalid`` when an
 argument could not be read, which is answered without the main thread, and
 ``refused`` when VPP was stopping. The routes themselves are in ``show ip
-fib`` and ``show ip6 fib``, under the source ``cradle``.
+fib`` and ``show ip6 fib``, and the labels in ``show mpls fib``, under the
+source ``cradle``. The ``routes`` of a nexthop count the labels which use it
+as well. The line about MPLS is there once there was a label.
 
 ``flushes`` counts the times everything was removed for a new client, and
-``resyncs`` the begins of a resync, with the routes each way took away.
+``resyncs`` the begins of a resync, with the routes each way took away; a
+label counts as a route there.
 
 ``GetStats`` returns the same counters. It is the call which zebra-rs probes
 an engine with.
@@ -379,6 +470,10 @@ makes the calls of the plugin one at a time, and loads it:
    $ cradle_test_client /run/vpp/cradle.sock nexthop 1 via 10.0.12.2 ifindex 7
    $ cradle_test_client /run/vpp/cradle.sock route add 10.0.2.0/24 1
    $ cradle_test_client /run/vpp/cradle.sock dump ipv4 resolve
+   $ cradle_test_client /run/vpp/cradle.sock nexthop 2 via 10.0.12.2 ifindex 7 label 16003 ttl pipe
+   $ cradle_test_client /run/vpp/cradle.sock ilm add 16003 2 swap
+   $ cradle_test_client /run/vpp/cradle.sock ilm add 24000 3 pop-l3 table 100
+   $ cradle_test_client /run/vpp/cradle.sock dump mpls resolve
    $ cradle_test_client /run/vpp/cradle.sock port set e1 100
    $ cradle_test_client /run/vpp/cradle.sock load 1000000 1 batch 1000
    $ cradle_test_client --instance 42 /run/vpp/cradle.sock stats
@@ -395,16 +490,25 @@ the first of them may have to wait for. Without arguments it lists its
 commands.
 
 ``test/asf/test_cradle.py`` runs it against a VPP of the test framework:
-the server, routes, groups, tables, the refusals, the capabilities, a
-resync and a new client which knows of none. There is
-no linux-cp in it, so its nexthops are gateways without an interface. Ports
-and interfaces are tested with zebra-rs as the client, by the features
-``vpp_cradle`` and ``vpp_vrf_cradle`` of its BDD suite.
+the server, routes, groups, tables, the labels of a nexthop and each kind
+of incoming label, the refusals, the capabilities, a resync and a new
+client which knows of none. There is no linux-cp in it, so its nexthops are
+gateways without an interface, and no packet goes through it. Ports,
+interfaces and forwarding are tested with zebra-rs as the client, by the
+features ``vpp_cradle``, ``vpp_vrf_cradle`` and ``vpp_l3vpn_mpls`` of its
+BDD suite; the last one is an L3VPN over three VPP routers, with packets
+of both families under one label of a VRF.
 
 The proto
 ---------
 
-``proto/cradle.proto`` is an unchanged copy of the file of cradle-rs 1.1.10.
+``proto/cradle.proto`` is the file of cradle-rs 1.1.10 with three calls
+added which cradle-rs does not have yet: ``GetCapabilities``,
+``ResyncBegin`` and ``ResyncEnd``, with their messages. Nothing else
+differs. The copy in zebra-rs is a subset, the calls that client makes.
+The messages the two share are the same field for field but for one,
+``Service`` of the Kubernetes part, which has a field more here and which
+this plugin does not implement.
 cradle-rs is licensed AGPL-3.0-or-later, the rest of this plugin carries the
 Apache-2.0 license of VPP. The copies of the proto in cradle-rs, zebra-rs and
 here have to be kept in step.

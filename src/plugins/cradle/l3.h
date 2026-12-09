@@ -19,8 +19,11 @@ typedef struct
   u8 *oif;		  /* the name in Linux, a c-string, if oif_index is 0 */
   u32 oif_index;	  /* the ifindex of Linux */
   u32 backup_id;
-  u32 n_routes; /* which use it by its id; those of a group are not counted */
-  u16 epoch;	/* of the resync it was last set in */
+  /* which use it by its id, labels as well as routes; those of a group are
+     not counted */
+  u32 n_routes;
+  fib_mpls_label_t *labels; /* which it puts on a packet, the outermost first */
+  u16 epoch;		    /* of the resync it was last set in */
   u8 has_gateway;
   u8 is_ip6; /* the family of the gateway */
   u8 encap;  /* CRADLE_NH_ENCAP_*, what VPP does not do yet */
@@ -60,6 +63,33 @@ typedef struct
   u8 is_group;
 } cradle_route_state_t;
 
+/* How a label is in the MPLS FIB of VPP. */
+typedef enum
+{
+  /* The packet goes to the nexthop, with its labels in place of the one it
+     came with, or with none. */
+  CRADLE_ILM_PATH,
+  /* The label is popped and what is under it is looked up: another label,
+     or a packet in a table. */
+  CRADLE_ILM_LOOKUP,
+} cradle_ilm_kind_t;
+
+/* An incoming label. Beyond what the client said of it, it keeps what its
+   entries in the FIB were made as, to change them in place when it is set
+   again. */
+typedef struct
+{
+  u32 label;
+  u32 nexthop_id;
+  u32 table_id; /* of CRADLE_ILM_LOOKUP */
+  u16 epoch;
+  u8 action;	 /* CRADLE_MPLS_OP_* */
+  u8 is_uniform; /* of CRADLE_MPLS_OP_POP_L3 */
+  u8 kind;	 /* cradle_ilm_kind_t */
+  u8 payload;	 /* dpo_proto_t, what the entry for the last label says is under it */
+  u8 has_neos;	 /* there is an entry for the label with others under it */
+} cradle_ilm_t;
+
 #define CRADLE_ROUTE_PAGE_LOG2 12
 #define CRADLE_ROUTE_PAGE_SIZE (1 << CRADLE_ROUTE_PAGE_LOG2)
 
@@ -71,6 +101,7 @@ typedef struct
   index_t (*lcp_pair_find_by_vif) (u32 vif_index);
   lcp_itf_pair_t *(*lcp_pair_get) (index_t index);
   void (*lcp_pair_walk) (lcp_itf_pair_walk_cb_t cb, void *ctx);
+  void (*lcp_pair_register_vft) (lcp_itf_pair_vft_t *vft);
   void (*lcp_set_netlink_processing_active) (u8 is_processing);
   u8 (*lcp_get_netlink_processing_active) (void);
   u8 has_linux_nl;
@@ -83,6 +114,12 @@ typedef struct
   uword *table_by_id;
   cradle_port_t *ports; /* pool */
   uword *port_by_name;
+  cradle_ilm_t *ilms; /* pool */
+  uword *ilm_by_label;
+
+  /* The MPLS table, ~0 until a label is first named. From then on every
+     interface linux-cp has a pair for takes labelled packets. */
+  u32 mpls_fib_index;
 
   /* pages of CRADLE_ROUTE_PAGE_SIZE states, by the index of the FIB entry */
   cradle_route_state_t **route_pages;
@@ -109,6 +146,11 @@ typedef struct
   u64 n_route_errors;
   u64 n_neighbor_sets;
   u64 n_port_binds; /* an interface was moved to another table */
+  u64 n_ilm_adds;
+  u64 n_ilm_dels;
+  u64 n_ilm_dels_absent;
+  u64 n_ilm_errors;
+  u64 n_mpls_interfaces; /* which the plugin enabled MPLS on */
   u64 n_flushes;
   u64 n_flushed_routes;
   u64 n_resyncs;
@@ -131,6 +173,8 @@ void cradle_l3_set_nexthop_group (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_add_route (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_del_route (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_set_neighbor (vlib_main_t *vm, cradle_req_t *r);
+void cradle_l3_add_ilm (vlib_main_t *vm, cradle_req_t *r);
+void cradle_l3_del_ilm (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_get_fib_summary (vlib_main_t *vm, cradle_req_t *r);
 void cradle_l3_dump (vlib_main_t *vm, cradle_req_t *r);
 

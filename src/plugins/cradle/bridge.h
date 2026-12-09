@@ -57,6 +57,8 @@ typedef enum
   CRADLE_OP_DUMP,
   CRADLE_OP_RESYNC_BEGIN,
   CRADLE_OP_RESYNC_END,
+  CRADLE_OP_ADD_ILM,
+  CRADLE_OP_DEL_ILM,
   CRADLE_N_OPS,
 } cradle_op_t;
 
@@ -93,11 +95,24 @@ typedef struct
 #define CRADLE_NH_F_SRV6   (1 << 3)
 #define CRADLE_NH_F_GTP	   (1 << 4)
 
-/* What a nexthop asks for beyond a gateway and an interface. */
-#define CRADLE_NH_ENCAP_MPLS  (1 << 0)
+/* What a nexthop asks for beyond a gateway, an interface and labels, and
+   which VPP does not do yet. */
 #define CRADLE_NH_ENCAP_SRV6  (1 << 1)
 #define CRADLE_NH_ENCAP_GTP   (1 << 2)
 #define CRADLE_NH_ENCAP_VXLAN (1 << 3)
+
+/* the most labels a nexthop puts on a packet */
+#define CRADLE_MAX_LABELS 12
+
+/* the highest value of a label, and the lowest one which is not reserved */
+#define CRADLE_LABEL_MAX	    0xfffff
+#define CRADLE_LABEL_MIN_UNRESERVED 16
+
+/* Ilm.action, the MPLS_OP_* of the contract */
+#define CRADLE_MPLS_OP_SWAP   0 /* the labels of the nexthop for the one on top */
+#define CRADLE_MPLS_OP_POP_L3 1 /* pop, and look the packet up in a table */
+#define CRADLE_MPLS_OP_POP    2
+#define CRADLE_MPLS_OP_POP_L2 3 /* pop into a bridge domain */
 
 typedef struct
 {
@@ -110,24 +125,30 @@ typedef struct
 /* DumpRequest.table, the tables which VPP has */
 #define CRADLE_DUMP_IPV4    1
 #define CRADLE_DUMP_IPV6    2
+#define CRADLE_DUMP_MPLS    3
 #define CRADLE_DUMP_NEXTHOP 5
 
-/* One entry of a dump: a route, with its nexthop if the client asked for it
-   and it has one, or a nexthop, or a group with its members. */
+/* One entry of a dump: a route or a label, with its nexthop if the client
+   asked for it and it has one, or a nexthop, or a group with its members. */
 typedef struct
 {
   uint8_t is_route;
-  uint8_t has_nexthop; /* of a route: gateway, oif and nh_flags are filled in */
+  uint8_t is_ilm;
+  uint8_t has_nexthop; /* of a route or a label: the nexthop is filled in */
   uint8_t has_gateway;
+  uint8_t n_labels;
   cradle_ip_t prefix; /* of a route */
-  uint32_t table_id;  /* of a route */
+  uint32_t table_id;  /* of a route, or which a label pops into */
   uint32_t flags;     /* of a route, CRADLE_FIB_F_* */
+  uint32_t label;     /* of a label */
+  uint32_t action;    /* of a label, CRADLE_MPLS_OP_* */
   uint32_t id;	      /* of the nexthop or of the group */
   cradle_ip_t gateway;
   uint32_t oif;	     /* the ifindex of Linux */
   uint32_t nh_flags; /* CRADLE_NH_F_* */
   uint32_t backup_id;
-  uint32_t *members; /* of a group, allocated with malloc() */
+  uint32_t labels[CRADLE_MAX_LABELS]; /* of the nexthop, the outermost first */
+  uint32_t *members;		      /* of a group, allocated with malloc() */
   uint32_t n_members;
 } cradle_dump_entry_t;
 
@@ -177,6 +198,9 @@ typedef struct cradle_req
       char oif[CRADLE_IFNAME_LEN]; /* used when oif_index is 0 */
       uint32_t oif_index;	   /* the ifindex of Linux */
       uint32_t backup_id;
+      uint32_t labels[CRADLE_MAX_LABELS]; /* the outermost first */
+      uint8_t n_labels;
+      uint8_t is_pipe; /* the labels get a TTL of their own, not that of the packet */
       uint8_t has_gateway;
       uint8_t is_ip6;
       uint8_t encap; /* CRADLE_NH_ENCAP_* */
@@ -213,6 +237,20 @@ typedef struct cradle_req
       char oif[CRADLE_IFNAME_LEN]; /* used when oif_index is 0 */
       uint32_t oif_index;
     } set_neighbor;
+
+    struct
+    {
+      uint32_t label;
+      uint32_t nexthop_id;
+      uint32_t action;	  /* CRADLE_MPLS_OP_* */
+      uint32_t table_id;  /* which CRADLE_MPLS_OP_POP_L3 pops into */
+      uint8_t is_uniform; /* the packet which is popped gets the TTL of the label */
+    } add_ilm;
+
+    struct
+    {
+      uint32_t label;
+    } del_ilm;
 
     struct
     {

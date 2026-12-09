@@ -97,7 +97,7 @@ class TestCradle(VppAsfTestCase):
         before = self.stats()
         after = self.stats()
         self.assertEqual(after["rpc_calls"], before["rpc_calls"] + 1)
-        self.assertEqual(after["rpc_failed"], 0)
+        self.assertEqual(after["rpc_failed"], before["rpc_failed"])
 
         # the same for as long as this VPP runs, a client tells a restart by it
         self.assertGreater(before["engine_start_time"], 0)
@@ -117,16 +117,19 @@ class TestCradle(VppAsfTestCase):
 
         after = self.stats()
         self.assertEqual(after["rpc_calls"], before["rpc_calls"] + 5001)
-        self.assertEqual(after["rpc_failed"], 0)
+        self.assertEqual(after["rpc_failed"], before["rpc_failed"])
 
         # the main loop is alive and nothing is left over
         self.assertIn("0 now", self.vapi.cli("show cradle"))
 
     # The tests below share one VPP: each uses ids and prefixes of its own
-    # and takes its routes away. An interface of the contract is one of
-    # Linux, which the plugin finds through linux-cp; there is none here, so
-    # the nexthops are gateways which VPP's FIB resolves itself. Ports and
-    # interfaces are tested with zebra-rs, by its vpp_cradle features.
+    # and takes its routes away. A table stays once it was named, so a route
+    # is looked for by the source of the plugin on it, "cradle refs". An
+    # interface of the contract is one of Linux, which the plugin finds
+    # through linux-cp; there is none here, so the nexthops are gateways
+    # which VPP's FIB resolves itself, and no packet is forwarded. Ports,
+    # interfaces and forwarding are tested with zebra-rs, by its vpp_cradle
+    # features.
 
     def test_route(self):
         """a route is in the FIB under the source of the plugin"""
@@ -146,7 +149,7 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(self.stats()["routes4"], before)
 
         self.ok("route", "del", "10.101.0.0/24")
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.101.0.0/24"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.101.0.0/24"))
         self.assertEqual(self.stats()["routes4"], before - 1)
 
         # a route which is not there is deleted all the same
@@ -162,7 +165,7 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("2001:db8:102::/64 table 0 id 102", self.ok("dump", "ipv6"))
 
         self.ok("route", "del", "2001:db8:102::/64")
-        self.assertNotIn("cradle", self.vapi.cli("show ip6 fib 2001:db8:102::/64"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip6 fib 2001:db8:102::/64"))
 
     def test_group(self):
         """the nexthops of a group are the paths of a route"""
@@ -188,7 +191,9 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "121", "via", "10.255.0.21")
         self.ok("route", "add", "10.120.0.0/24", "121", "table", "1200")
         self.assertIn("cradle", self.vapi.cli("show ip fib table 1200 10.120.0.0/24"))
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib table 0 10.120.0.0/24"))
+        self.assertNotIn(
+            "cradle refs", self.vapi.cli("show ip fib table 0 10.120.0.0/24")
+        )
         self.assertIn(
             "10.120.0.0/24 table 1200 id 121",
             self.ok("dump", "ipv4", "table", "1200"),
@@ -209,15 +214,125 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "131", "via", "10.255.0.31", "ifindex", "4242")
         self.refused(9, "route", "add", "10.130.0.0/24", "131")
 
-        # UNIMPLEMENTED: a nexthop with labels is kept, a route cannot use it
-        self.ok("nexthop", "132", "via", "10.255.0.32", "label", "100")
+        # UNIMPLEMENTED: a nexthop with segments is kept, a route cannot use it
+        self.ok("nexthop", "132", "via", "10.255.0.32", "seg", "2001:db8:132::1")
         self.refused(12, "route", "add", "10.130.0.0/24", "132")
 
         # INVALID_ARGUMENT is answered before the main thread sees the call
         self.refused(3, "route", "add", "10.130.0.0/33", "131")
 
         self.assertEqual(self.stats()["rpc_failed"], failed + 4)
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.130.0.0/24"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.130.0.0/24"))
+
+    def test_labels(self):
+        """a nexthop puts its labels on the packets of a route"""
+        self.ok(
+            "nexthop", "171", "via", "10.255.0.71", "label", "1710", "label", "1711"
+        )
+        self.ok("route", "add", "10.171.0.0/24", "171")
+        fib = self.vapi.cli("show ip fib 10.171.0.0/24")
+        # the TTL of the labels is that of the packet unless pipe is said
+        self.assertIn(
+            "labels:[[1710 uniform ttl:0 exp:0][1711 uniform ttl:0 exp:0]]", fib
+        )
+        self.assertIn(
+            "10.171.0.0/24 table 0 id 171 flags 0 via '10.255.0.71' ifindex 0 "
+            "nh-flags 4 labels 1710 1711",
+            self.ok("dump", "ipv4", "resolve"),
+        )
+
+        # set again without them, and the route again: they are gone
+        self.ok("nexthop", "171", "via", "10.255.0.71")
+        self.ok("route", "add", "10.171.0.0/24", "171")
+        self.assertNotIn("labels:", self.vapi.cli("show ip fib 10.171.0.0/24"))
+
+        self.ok(
+            "nexthop", "172", "via", "2001:db8:172::1", "label", "1720", "ttl", "pipe"
+        )
+        self.ok("route", "add", "2001:db8:1720::/64", "172")
+        fib = self.vapi.cli("show ip6 fib 2001:db8:1720::/64")
+        self.assertIn("labels:[[1720 pipe ttl:255 exp:0]]", fib)
+
+        # INVALID_ARGUMENT: more labels than a nexthop has, a label of 21 bits
+        self.refused(3, "nexthop", "173", "via", "10.255.0.73", *["label", "100"] * 13)
+        self.refused(3, "nexthop", "173", "via", "10.255.0.73", "label", "1048576")
+
+        self.ok("route", "del", "10.171.0.0/24")
+        self.ok("route", "del", "2001:db8:1720::/64")
+
+    def test_ilm(self):
+        """an incoming label is swapped, popped, or popped into a table"""
+        before = self.stats()
+        self.ok("nexthop", "181", "via", "10.255.0.81", "label", "1810")
+        self.ok("nexthop", "182", "via", "2001:db8:182::1")
+        self.ok("nexthop", "183")
+
+        # the nexthop has labels: a swap, whether the label is the last or not
+        self.ok("ilm", "add", "18001", "181", "swap")
+        fib = self.vapi.cli("show mpls fib 18001")
+        self.assertIn("18001:neos/21", fib)
+        self.assertIn("18001:eos/21", fib)
+        self.assertEqual(fib.count("labels:[[1810 uniform ttl:0 exp:0]]"), 2)
+
+        # it has none: the label is popped and the packet goes to the gateway
+        self.ok("ilm", "add", "18002", "182", "swap")
+        fib = self.vapi.cli("show mpls fib 18002")
+        self.assertEqual(fib.count("labels:[[pop pipe"), 2)
+        self.assertEqual(fib.count("via 2001:db8:182::1"), 2)
+
+        # it has nothing: the label is the router's own, what is under it is
+        # looked up, a label in the MPLS table and a packet in the default one
+        self.ok("ilm", "add", "18003", "183", "swap")
+        fib = self.vapi.cli("show mpls fib 18003")
+        self.assertIn("unicast lookup in MPLS-VRF:0", fib)
+        self.assertIn("cradle-mpls-pop-ip: ip4 table 0, ip6 table 0, pipe", fib)
+
+        # the label of a VRF: the last one only, a packet of either family
+        self.ok("ilm", "add", "18004", "183", "pop-l3", "table", "1800", "uniform")
+        fib = self.vapi.cli("show mpls fib 18004")
+        self.assertNotIn("18004:neos/21", fib)
+        self.assertIn(
+            "cradle-mpls-pop-ip: ip4 table 1800, ip6 table 1800, uniform", fib
+        )
+        self.assertIn("ip4, uniform", fib)
+        self.assertIn("unicast lookup in ipv6-VRF:1800", fib)
+
+        dump = self.ok("dump", "mpls", "resolve")
+        self.assertIn(
+            "label 18001 swap id 181 table 0 via '10.255.0.81' ifindex 0 "
+            "nh-flags 4 labels 1810",
+            dump,
+        )
+        self.assertIn("label 18004 pop_l3 id 183 table 1800 via ''", dump)
+        self.assertIn("label 18004 pop_l3 id 183 table 1800\n", self.ok("dump", "mpls"))
+        self.assertEqual(self.stats()["labels"], before["labels"] + 4)
+
+        # set again as something else, each is changed where it is
+        self.ok("ilm", "add", "18004", "181", "swap")
+        self.assertIn("18004:neos/21", self.vapi.cli("show mpls fib 18004"))
+        self.ok("ilm", "add", "18001", "183", "pop-l3", "table", "1800")
+        fib = self.vapi.cli("show mpls fib 18001")
+        self.assertNotIn("18001:neos/21", fib)
+        self.assertIn("ip4 table 1800, ip6 table 1800, pipe", fib)
+        self.ok("ilm", "add", "18002", "181", "swap")
+        self.assertNotIn("labels:[[pop", self.vapi.cli("show mpls fib 18002"))
+        self.assertEqual(self.stats()["labels"], before["labels"] + 4)
+
+        # UNIMPLEMENTED into a bridge domain, INVALID_ARGUMENT a reserved
+        # label, NOT_FOUND a nexthop which was never set
+        self.refused(12, "ilm", "add", "18005", "183", "pop-l2")
+        self.refused(3, "ilm", "add", "15", "183", "swap")
+        self.refused(5, "ilm", "add", "18005", "9999", "swap")
+        self.assertNotIn("18005:", self.vapi.cli("show mpls fib 18005"))
+
+        # a label which is not there is deleted without an error
+        for label in ("18001", "18002", "18003", "18004", "18009"):
+            self.ok("ilm", "del", label)
+            self.assertNotIn(f"{label}:", self.vapi.cli(f"show mpls fib {label}"))
+        after = self.stats()
+        self.assertEqual(after["labels"], before["labels"])
+        self.assertEqual(after["label_dels_absent"], before["label_dels_absent"] + 1)
+        self.assertEqual(after["label_errors"], before["label_errors"] + 3)
 
     def test_capabilities(self):
         """the plugin says what it is and what it can do"""
@@ -239,6 +354,8 @@ class TestCradle(VppAsfTestCase):
         self.ok("route", "add", "10.152.0.0/24", "152", instance=5151)
         self.ok("route", "add", "2001:db8:151::/64", "152", instance=5151)
         self.ok("route", "add", "10.153.0.0/24", "151", "table", "1510", instance=5151)
+        self.ok("ilm", "add", "15100", "151", "swap", instance=5151)
+        self.ok("ilm", "add", "15101", "152", "swap", instance=5151)
         before = self.stats()
 
         # another client reads: that decides nothing
@@ -255,21 +372,28 @@ class TestCradle(VppAsfTestCase):
         self.assertIn("via 10.255.0.52", self.vapi.cli("show ip fib 10.152.0.0/24"))
 
         # it sends one of the routes again, by another nexthop id
+        # and one of the labels
         self.ok("nexthop", "161", "via", "10.255.0.51", instance=5152)
         self.ok("route", "add", "10.151.0.0/24", "161", instance=5152)
+        self.ok("ilm", "add", "15100", "161", "swap", instance=5152)
+        self.assertEqual(self.stats()["labels"], before["labels"])
 
-        # the end: what it did not send goes, with the table nothing is in
+        # the end: what it did not send goes, with the table nothing is in;
+        # a label counts as a route
         out = self.ok("resync", "end", instance=5152)
-        self.assertIn("removed 3 routes, 2 nexthops, 0 ports", out)
+        self.assertIn("removed 4 routes, 2 nexthops, 0 ports", out)
         after = self.stats()
+        self.assertEqual(after["labels"], before["labels"] - 1)
+        self.assertIn("15100:eos/21", self.vapi.cli("show mpls fib 15100"))
+        self.assertNotIn("15101:", self.vapi.cli("show mpls fib 15101"))
         self.assertEqual(after["routes4"], before["routes4"] - 2)
         self.assertEqual(after["routes6"], before["routes6"] - 1)
         self.assertEqual(after["tables"], before["tables"] - 1)
         self.assertEqual(after["resync_open"], 0)
-        self.assertEqual(after["swept_routes"], before["swept_routes"] + 3)
+        self.assertEqual(after["swept_routes"], before["swept_routes"] + 4)
         self.assertIn("cradle", self.vapi.cli("show ip fib 10.151.0.0/24"))
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.152.0.0/24"))
-        self.assertNotIn("cradle", self.vapi.cli("show ip6 fib 2001:db8:151::/64"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.152.0.0/24"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip6 fib 2001:db8:151::/64"))
         self.assertIn(
             "10.151.0.0/24 table 0 id 161", self.ok("dump", "ipv4", instance=5152)
         )
@@ -279,12 +403,14 @@ class TestCradle(VppAsfTestCase):
         self.assertEqual(self.stats()["routes4"], after["routes4"])
 
         self.ok("route", "del", "10.151.0.0/24", instance=5152)
+        self.ok("ilm", "del", "15100", instance=5152)
 
     def test_z_new_client(self):
         """a client which knows no resync takes over: what was there goes"""
         # Named so that it runs last: from here on the plugin has a client
         # with a name, which stays.
         self.ok("nexthop", "141", "via", "10.255.0.41")
+        self.ok("ilm", "add", "14100", "141", "swap")
         before = self.stats()
         out = self.ok("load", "20000", "141", "batch", "1000")
         self.assertIn("added 20000 routes, 0 calls failed", out)
@@ -300,6 +426,8 @@ class TestCradle(VppAsfTestCase):
         self.ok("nexthop", "142", "via", "10.255.0.42", instance=4242)
         after = self.stats(instance=4242)
         self.assertEqual(after["routes4"], 0)
+        self.assertEqual(after["labels"], 0)
+        self.assertNotIn("14100:", self.vapi.cli("show mpls fib 14100"))
         self.assertEqual(after["nexthops"], 1)
         self.assertEqual(after["flushes"], before["flushes"] + 1)
         self.assertEqual(
@@ -307,7 +435,7 @@ class TestCradle(VppAsfTestCase):
             before["flushed_routes"] + before["routes4"] + 20000,
         )
         self.assertEqual(after["client_sessions"], before["client_sessions"] + 1)
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib 1.0.0.0/24"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 1.0.0.0/24"))
 
         # the same name again, and a call without one: nothing is removed
         self.ok("route", "add", "10.140.0.0/24", "142", instance=4242)
@@ -318,7 +446,7 @@ class TestCradle(VppAsfTestCase):
         # another name: again
         self.ok("nexthop", "143", "via", "10.255.0.43", instance=4243)
         self.assertEqual(self.stats(instance=4243)["routes4"], 0)
-        self.assertNotIn("cradle", self.vapi.cli("show ip fib 10.140.0.0/24"))
+        self.assertNotIn("cradle refs", self.vapi.cli("show ip fib 10.140.0.0/24"))
 
 
 if __name__ == "__main__":
