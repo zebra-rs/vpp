@@ -114,8 +114,8 @@ sr_cli_localsid (char is_del, ip6_address_t *localsid_addr, u16 localsid_prefix_
 				  FIB_SOURCE_SR);
 
 	  /* In case it is a Xconnect iface remove the (OIF, NHOP) adj */
-	  if (ls->behavior == SR_BEHAVIOR_X || ls->behavior == SR_BEHAVIOR_DX6
-	      || ls->behavior == SR_BEHAVIOR_DX4)
+	  if (ls->behavior == SR_BEHAVIOR_X || ls->behavior == SR_BEHAVIOR_UA ||
+	      ls->behavior == SR_BEHAVIOR_DX6 || ls->behavior == SR_BEHAVIOR_DX4)
 	    adj_unlock (ls->nh_adj);
 
 	  if (ls->behavior >= SR_BEHAVIOR_CURRENT_LAST)
