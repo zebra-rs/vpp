@@ -65,11 +65,9 @@ _Static_assert((sizeof(mpls_disp_dpo_t) <= CLIB_CACHE_LINE_BYTES),
  * @param mode The LSP mode; pipe or uniform
  * @param dpo The parent of the created MPLS label object
  */
-extern void mpls_disp_dpo_create(dpo_proto_t payload_proto,
-                                 fib_rpf_id_t rpf_id,
-                                 fib_mpls_lsp_mode_t mode,
-                                 const dpo_id_t *parent,
-                                 dpo_id_t *dpo);
+__clib_export extern void mpls_disp_dpo_create (dpo_proto_t payload_proto, fib_rpf_id_t rpf_id,
+						fib_mpls_lsp_mode_t mode, const dpo_id_t *parent,
+						dpo_id_t *dpo);
 
 extern u8 *format_mpls_disp_dpo (u8 *s, va_list *args) __clib_va_args ("index_t, u32");
 

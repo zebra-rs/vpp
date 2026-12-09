@@ -41,12 +41,23 @@ usage ()
     "unimplemented                            expects UNIMPLEMENTED from an RPC VPP does not have\n"
     "bench <calls> <threads>                  GetStats <calls> times from <threads> threads\n"
     "port set <name> <table> | port del <name>\n"
-    "nexthop <id> [via <address>] [ifindex <n>] [dev <name>] [label <n>]\n"
+    "nexthop <id> [via <address>] [ifindex <n>] [dev <name>] [label <n>]... [ttl pipe|uniform]\n"
+    "           [seg <address>]... [mode encaps|insert] [gtp <address>]\n"
+    "                                         the labels the outermost first; their TTL is that\n"
+    "                                         of the packet (uniform) unless pipe is said; the\n"
+    "                                         segments the first to be visited first\n"
+    "ilm add <label> <id> swap|pop|pop-l3|pop-l2 [table <id>] [uniform]\n"
+    "ilm del <label>                          an incoming label, by the nexthop <id>\n"
+    "sid add <address>[/<len>] <behavior> [table <id>] [ifindex <n>] [nh6 <address>]\n"
+    "           [nexthop <id>] [block <bits>] [psp] [usp] [usd]\n"
+    "sid del <address>[/<len>]                a local SID; <behavior> is a name as the dump\n"
+    "                                         prints it, End.DT46 or uN, or its number\n"
+    "source <address>                         SetSrv6EncapSource\n"
     "group <id> <nexthop-id>...\n"
     "route add <prefix> <id> [table <id>] [group]\n"
     "route del <prefix> [table <id>]\n"
     "neighbor <address> <mac> ifindex <n>\n"
-    "dump ipv4|ipv6|nexthop [table <id>] [resolve] [count]\n"
+    "dump ipv4|ipv6|mpls|srv6|nexthop [table <id>] [resolve] [count]\n"
     "load <count> <id> [batch <n>] [table <id>] [del]\n"
     "                                         adds, or deletes, <count> prefixes of 24 bits from\n"
     "                                         1.0.0.0 on, one call at a time or <n> in a call,\n"
@@ -105,19 +116,19 @@ static int
 unimplemented (Cradle::Stub *stub)
 {
   grpc::ClientContext ctx;
-  cradle::v1::IlmDel req;
+  cradle::v1::ReleaseIpRequest req;
   cradle::v1::Empty reply;
   grpc::Status s;
 
   set_deadline (&ctx);
-  s = stub->DelIlm (&ctx, req, &reply);
+  s = stub->ReleaseIp (&ctx, req, &reply);
   if (s.error_code () != grpc::StatusCode::UNIMPLEMENTED)
     {
-      fprintf (stderr, "DelIlm: status %d, expected UNIMPLEMENTED\n", s.error_code ());
+      fprintf (stderr, "ReleaseIp: status %d, expected UNIMPLEMENTED\n", s.error_code ());
       return 1;
     }
 
-  printf ("DelIlm: UNIMPLEMENTED\n");
+  printf ("ReleaseIp: UNIMPLEMENTED\n");
   return 0;
 }
 
@@ -243,12 +254,167 @@ nexthop (Cradle::Stub *stub, const std::vector<std::string> &args)
 	req.set_oif (value);
       else if (args[i] == "label")
 	req.add_labels (strtoul (value.c_str (), nullptr, 0));
+      else if (args[i] == "ttl" && (value == "pipe" || value == "uniform"))
+	req.set_mpls_pipe_ttl (value == "pipe");
+      else if (args[i] == "seg")
+	req.add_segs (value);
+      else if (args[i] == "mode" && (value == "encaps" || value == "insert"))
+	req.set_encap_mode (value == "insert" ? 2 : 0);
+      else if (args[i] == "gtp")
+	req.set_gtp_dst (value);
       else
 	return usage ();
     }
 
   set_deadline (&ctx);
   return report ("SetNexthop", stub->SetNexthop (&ctx, req, &reply));
+}
+
+/* LocalSid.behavior by the name the dump prints, the SRV6_BH_* of the
+   contract in their order */
+static const std::vector<std::string> sid_behaviors = {
+  "End",   "End.X",   "End.DT4",  "End.DT6",  "End.DT46", "End.B6.Encaps", "uN",
+  "uA",	   "uA.lib",  "End.DT2U", "End.DT2M", "End.M",	  "End.Replace",   "End.X.Replace",
+  "End.T", "End.DX4", "End.DX6",  "End.DX2",  "End.DX2V", "End.Replicate",
+};
+
+/* "address" or "address/length" */
+template <typename Sid>
+static void
+set_sid (const std::string &arg, Sid *req)
+{
+  size_t slash = arg.find ('/');
+
+  req->set_sid (arg.substr (0, slash));
+  req->set_prefix_len (slash == std::string::npos ? 128 :
+						    strtoul (arg.c_str () + slash + 1, nullptr, 0));
+}
+
+static int
+sid (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () == 2 && args[0] == "del")
+    {
+      cradle::v1::LocalSidDel req;
+
+      set_sid (args[1], &req);
+      return report ("DelLocalSid", stub->DelLocalSid (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 3 && args[0] == "add")
+    {
+      cradle::v1::LocalSid req;
+      uint32_t behavior = 0;
+
+      set_sid (args[1], &req);
+
+      while (behavior < sid_behaviors.size () && sid_behaviors[behavior] != args[2])
+	behavior++;
+      if (behavior == sid_behaviors.size ())
+	{
+	  char *end;
+
+	  behavior = strtoul (args[2].c_str (), &end, 0);
+	  if (*end || end == args[2].c_str ())
+	    return usage ();
+	}
+      req.set_behavior (behavior);
+
+      for (size_t i = 3; i < args.size (); i++)
+	{
+	  if (args[i] == "psp" || args[i] == "usp" || args[i] == "usd")
+	    {
+	      req.set_flavors (req.flavors () | (args[i] == "psp" ? 1 : args[i] == "usp" ? 2 : 4));
+	      continue;
+	    }
+	  if (i + 1 >= args.size ())
+	    return usage ();
+
+	  const std::string &value = args[i + 1];
+
+	  if (args[i] == "table")
+	    req.set_vrf_table_id (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "ifindex")
+	    req.set_oif (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "nh6")
+	    req.set_nh6 (value);
+	  else if (args[i] == "nexthop")
+	    req.set_nexthop_id (strtoul (value.c_str (), nullptr, 0));
+	  else if (args[i] == "block")
+	    req.set_lb_bits (strtoul (value.c_str (), nullptr, 0));
+	  else
+	    return usage ();
+	  i++;
+	}
+
+      return report ("AddLocalSid", stub->AddLocalSid (&ctx, req, &reply));
+    }
+
+  return usage ();
+}
+
+static int
+source (Cradle::Stub *stub, const std::string &addr)
+{
+  grpc::ClientContext ctx;
+  cradle::v1::Srv6EncapSource req;
+  cradle::v1::Empty reply;
+
+  req.set_addr (addr);
+  set_deadline (&ctx);
+  return report ("SetSrv6EncapSource", stub->SetSrv6EncapSource (&ctx, req, &reply));
+}
+
+static int
+ilm (Cradle::Stub *stub, const std::vector<std::string> &args)
+{
+  static const std::vector<std::string> actions = { "swap", "pop-l3", "pop", "pop-l2" };
+  grpc::ClientContext ctx;
+  cradle::v1::Empty reply;
+
+  set_deadline (&ctx);
+
+  if (args.size () == 2 && args[0] == "del")
+    {
+      cradle::v1::IlmDel req;
+
+      req.set_in_label (strtoul (args[1].c_str (), nullptr, 0));
+      return report ("DelIlm", stub->DelIlm (&ctx, req, &reply));
+    }
+
+  if (args.size () >= 4 && args[0] == "add")
+    {
+      cradle::v1::Ilm req;
+      uint32_t action = 0;
+
+      req.set_in_label (strtoul (args[1].c_str (), nullptr, 0));
+      req.set_nexthop_id (strtoul (args[2].c_str (), nullptr, 0));
+
+      while (action < actions.size () && actions[action] != args[3])
+	action++;
+      if (action == actions.size ())
+	return usage ();
+      req.set_action (action);
+
+      for (size_t i = 4; i < args.size (); i++)
+	{
+	  if (args[i] == "table" && i + 1 < args.size ())
+	    req.set_vrf_table_id (strtoul (args[++i].c_str (), nullptr, 0));
+	  else if (args[i] == "uniform")
+	    req.set_ttl_uniform (true);
+	  else
+	    return usage ();
+	}
+
+      return report ("AddIlm", stub->AddIlm (&ctx, req, &reply));
+    }
+
+  return usage ();
 }
 
 static int
@@ -368,6 +534,19 @@ neighbor (Cradle::Stub *stub, const std::vector<std::string> &args)
   return report ("SetNeighbor4", stub->SetNeighbor4 (&ctx, req, &reply));
 }
 
+/* the labels of a nexthop, if it has any */
+template <typename Labels>
+static void
+print_labels (const Labels &labels)
+{
+  if (labels.empty ())
+    return;
+
+  printf (" labels");
+  for (uint32_t label : labels)
+    printf (" %u", label);
+}
+
 static int
 dump (Cradle::Stub *stub, const std::vector<std::string> &args)
 {
@@ -388,6 +567,8 @@ dump (Cradle::Stub *stub, const std::vector<std::string> &args)
     req.set_table (cradle::v1::DUMP_NEXTHOP);
   else if (args[0] == "mpls")
     req.set_table (cradle::v1::DUMP_MPLS);
+  else if (args[0] == "srv6")
+    req.set_table (cradle::v1::DUMP_SRV6);
   else
     return usage ();
 
@@ -420,8 +601,45 @@ dump (Cradle::Stub *stub, const std::vector<std::string> &args)
 	  printf ("%s table %u id %u flags %u", f.prefix ().c_str (), f.vrf (), f.nexthop_id (),
 		  f.flags ());
 	  if (f.has_nh ())
-	    printf (" via '%s' ifindex %u nh-flags %u", f.nh ().gateway ().c_str (), f.nh ().oif (),
-		    f.nh ().flags ());
+	    {
+	      printf (" via '%s' ifindex %u nh-flags %u", f.nh ().gateway ().c_str (),
+		      f.nh ().oif (), f.nh ().flags ());
+	      print_labels (f.nh ().labels ());
+	    }
+	  printf ("\n");
+	}
+      else if (e.has_mpls ())
+	{
+	  const auto &m = e.mpls ();
+
+	  printf ("label %u %s id %u table %u", m.label (), m.op ().c_str (), m.nexthop_id (),
+		  m.vrf ());
+	  if (m.has_nh ())
+	    {
+	      printf (" via '%s' ifindex %u nh-flags %u", m.nh ().gateway ().c_str (),
+		      m.nh ().oif (), m.nh ().flags ());
+	      print_labels (m.nh ().labels ());
+	    }
+	  printf ("\n");
+	}
+      else if (e.has_srv6_localsid ())
+	{
+	  const auto &l = e.srv6_localsid ();
+
+	  printf ("sid %s/%u %s flavors %u table %u id %u", l.sid ().c_str (), l.prefix_len (),
+		  l.behavior ().c_str (), l.flavors (), l.vrf (), l.nexthop_id ());
+	  if (l.has_nh ())
+	    printf (" via '%s' ifindex %u nh-flags %u", l.nh ().gateway ().c_str (), l.nh ().oif (),
+		    l.nh ().flags ());
+	  printf ("\n");
+	}
+      else if (e.has_srv6_encap ())
+	{
+	  const auto &c = e.srv6_encap ();
+
+	  printf ("segs id %u %s", c.nexthop_id (), c.mode ().c_str ());
+	  for (const std::string &seg : c.segs ())
+	    printf (" %s", seg.c_str ());
 	  printf ("\n");
 	}
       else if (e.has_nexthop ())
@@ -436,8 +654,12 @@ dump (Cradle::Stub *stub, const std::vector<std::string> &args)
 	      printf ("\n");
 	    }
 	  else
-	    printf ("nexthop %u via '%s' ifindex %u flags %u backup %u\n", h.id (),
-		    h.gateway ().c_str (), h.oif (), h.flags (), h.backup_id ());
+	    {
+	      printf ("nexthop %u via '%s' ifindex %u flags %u backup %u", h.id (),
+		      h.gateway ().c_str (), h.oif (), h.flags (), h.backup_id ());
+	      print_labels (h.labels ());
+	      printf ("\n");
+	    }
 	}
     }
 
@@ -692,6 +914,12 @@ main (int argc, char **argv)
     return port (stub.get (), args);
   if (command == "nexthop")
     return nexthop (stub.get (), args);
+  if (command == "ilm")
+    return ilm (stub.get (), args);
+  if (command == "sid")
+    return sid (stub.get (), args);
+  if (command == "source" && args.size () == 1)
+    return source (stub.get (), args[0]);
   if (command == "group")
     return group (stub.get (), args);
   if (command == "route")

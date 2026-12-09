@@ -93,7 +93,15 @@ add_vpp_plugin(cradle
   config.c
   cradle.c
   l3.c
+  mpls_dpo.c
+  mpls_node.c
   server.cc
+  srv6.c
+  srv6_node.c
+
+  MULTIARCH_SOURCES
+  mpls_node.c
+  srv6_node.c
 
   LINK_LIBRARIES
   cradle_proto

@@ -350,7 +350,7 @@ __clib_export extern int sr_policy_add (ip6_address_t *bsid, ip6_address_t *segm
 extern int sr_policy_mod (ip6_address_t *bsid, u32 index, u32 fib_table,
 			  u8 operation, ip6_address_t *segments,
 			  ip6_address_t *encap_src, u32 sl_index, u32 weight);
-extern int sr_policy_del (ip6_address_t * bsid, u32 index);
+__clib_export extern int sr_policy_del (ip6_address_t *bsid, u32 index);
 
 __clib_export extern int sr_cli_localsid (char is_del, ip6_address_t *localsid_addr,
 					  u16 localsid_prefix_len, char end_psp, u8 behavior,

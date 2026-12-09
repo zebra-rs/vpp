@@ -4,6 +4,7 @@
 
 #include <cradle/cradle.h>
 #include <cradle/l3.h>
+#include <cradle/srv6.h>
 
 static void
 show_cradle_nexthops (vlib_main_t *vm)
@@ -36,11 +37,22 @@ show_cradle_ports (vlib_main_t *vm)
 		     t->fib_index[FIB_PROTOCOL_IP4], t->fib_index[FIB_PROTOCOL_IP6]);
 }
 
+static void
+show_cradle_sids (vlib_main_t *vm)
+{
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
+  cradle_sid_t *sid;
+
+  pool_foreach (sid, tm->sids)
+    vlib_cli_output (vm, "SID %U", format_cradle_sid, sid);
+}
+
 static clib_error_t *
 show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   cradle_main_t *cm = &cradle_main;
   cradle_l3_main_t *lm = &cradle_l3_main;
+  cradle_srv6_main_t *tm = &cradle_srv6_main;
   u32 state = cm->is_started ? cradle_bridge_get_state (&cm->bridge) : CRADLE_SERVER_STOPPED;
 
   if (unformat (input, "nexthops"))
@@ -51,6 +63,11 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
   if (unformat (input, "ports"))
     {
       show_cradle_ports (vm);
+      return 0;
+    }
+  if (unformat (input, "sids"))
+    {
+      show_cradle_sids (vm);
       return 0;
     }
 
@@ -92,8 +109,26 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 		   "%lu failed",
 		   lm->n_route_adds, lm->n_route_dels, lm->n_route_dels_absent, lm->n_route_skips,
 		   lm->n_route_errors);
+  vlib_cli_output (vm, "labels:        %u, %lu set, %lu deleted, %lu not there, %lu failed",
+		   pool_elts (lm->ilms), lm->n_ilm_adds, lm->n_ilm_dels, lm->n_ilm_dels_absent,
+		   lm->n_ilm_errors);
+  if (lm->mpls_fib_index != ~0)
+    vlib_cli_output (vm, "               MPLS enabled on %lu interfaces", lm->n_mpls_interfaces);
+  vlib_cli_output (vm, "SIDs:          %u, %lu set, %lu deleted, %lu not there, %lu failed",
+		   pool_elts (tm->sids), tm->n_sid_adds, tm->n_sid_dels, tm->n_sid_dels_absent,
+		   tm->n_sid_errors);
   vlib_cli_output (vm, "nexthops:      %u, %u groups", pool_elts (lm->nexthops),
 		   pool_elts (lm->groups));
+  if (tm->n_policy_adds || tm->n_policy_errors || tm->has_encap_source)
+    {
+      u8 *s = format (0, "               %u with segments, %lu failed", tm->n_policies,
+		      tm->n_policy_errors);
+
+      if (tm->has_encap_source)
+	s = format (s, ", sent from %U", format_ip6_address, &tm->encap_source);
+      vlib_cli_output (vm, "%v", s);
+      vec_free (s);
+    }
   vlib_cli_output (vm, "ports:         %u, %u tables, %lu moves of an interface",
 		   pool_elts (lm->ports), pool_elts (lm->tables), lm->n_port_binds);
   vlib_cli_output (vm, "neighbours:    %lu set", lm->n_neighbor_sets);
@@ -110,6 +145,6 @@ show_cradle_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_comma
 
 VLIB_CLI_COMMAND (show_cradle_command, static) = {
   .path = "show cradle",
-  .short_help = "show cradle [nexthops|ports]",
+  .short_help = "show cradle [nexthops|ports|sids]",
   .function = show_cradle_command_fn,
 };
